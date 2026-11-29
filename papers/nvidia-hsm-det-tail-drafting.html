@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>NVIDIA HSM 与 HSGD：改善自回归投机草稿的尾部 | liuzhao09</title>
+<meta content="研究混合隐状态和梯度截断改善自回归 MTP 尾部 draft" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / nvidia-hsm-det-tail-drafting</p><h1 class="paper-title">NVIDIA HSM 与 HSGD：改善自回归投机草稿的尾部</h1><p class="paper-dek">研究混合隐状态和梯度截断改善自回归 MTP 尾部 draft</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">投机解码</span><span class="tag">多 token 预测</span><span class="tag">2026-11-30</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>NVIDIA</dd></div><div><dt>记录日期</dt><dd>2026-11-30</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 验证通过的 token 如何改变推理预算</a>
+<a class="toc-l2" href="#section-3">1.2 位置绑定与隐状态暴露是两类不同失配</a>
+<a class="toc-l2" href="#section-4">1.3 直接模拟的训练开销</a>
+<a class="toc-l1" href="#section-5">2. 方法</a>
+<a class="toc-l2" href="#section-6">2.1 对齐同一预测目标并采样</a>
+<a class="toc-l2" href="#section-7">2.2 随机截断状态与嵌入梯度</a>
+<a class="toc-l2" href="#section-8">2.3 联合训练和冻结主干增强</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 联合预训练的设计选择</a>
+<a class="toc-l2" href="#section-11">3.2 端到端共训和草稿长度</a>
+<a class="toc-l2" href="#section-12">3.3 冻结目标后的继续训练</a>
+<a class="toc-l2" href="#section-13">3.4 从组合结果分离 HSM</a>
+<a class="toc-l2" href="#section-14">3.5 EAGLE-3 方案的质量和显存</a>
+<a class="toc-l1" href="#section-15">4. 总结</a>
+<a class="toc-l2" href="#section-16">4.1 技术判断</a>
+<a class="toc-l2" href="#section-17">4.2 局限</a>
+<a class="toc-l2" href="#section-18">4.3 后续复现</a></nav><article class="article markdown-body"><h1>NVIDIA HSM 与 HSGD：改善自回归投机草稿的尾部</h1>
+<p>这篇 NVIDIA 论文由 Yaniv Galron、Rabeeh Karimi Mahabadi、Maor Ashkenazi 等撰写，前三位为共同贡献作者。arXiv v1 提交于北京时间 2026 年 11 月 25 日 18:02，正文题页日期为 11 月 26 日。作者比较联合预训练、冻结目标后增强及 EAGLE-3 草稿训练，追踪状态来源、反传路径、逐位置接受率和训练显存。源代码链接可访问，实验数值均为作者报告。 <a href="https://arxiv.org/abs/2611.34092">论文入口</a> · <a href="https://github.com/NVIDIA/Megatron-LM/blob/af8eef5e3e3fc3698b062162ca7356f825c99c8f/megatron/core/transformer/multi_token_prediction.py#L107">Megatron-LM 实现</a> · <a href="https://huggingface.co/nvidia/Nemotron-3-Super-120B-A12B-BF16-MTPv2">Nemotron 3 Super MTPv2 模型卡</a></p>
+<p><strong style="color:#c2410c">常规训练给草稿器的隐状态来自目标主干的一整段序列，或来自同一步多 token 预测的一整段序列。推理中，草稿器却要在目标状态前缀之后继续读取越来越长的自生成状态尾部。EAGLE-3 的训练期模拟能重现混合上下文，但会引入额外显存和专门的注意力遮罩。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 验证通过的 token 如何改变推理预算</h3>
+<p>常规自回归生成每产生一个新 token 就推进一次重模型的前向。低批量时，每一步都要读模型权重和已有 KV，算术密度受到限制。投机解码先让轻量草稿器预报多个候选，再一次向目标模型提交。目标模型以真实分布依次验证连续候选。第一次拒绝后，草稿后面的 token 失去可靠的条件前缀，需要丢弃；接受后能生成的额外 token 或拒绝位置的校正 token 来自目标验证过程。同一套正确的验证协议仍保持目标分布，草稿只决定验证可以少做多少次。EAGLE 类方法读取目标模型的中间特征，MTP 则可以随目标模型训练共享组件，使草稿状态带有更多任务相关信息。两类草稿器的共同成本在于候选需要一步步产生，而验证通常会把若干相邻位置压在同一次目标调用中。</p>
+<p>草稿器的利用率由前缀是否连续正确决定。某项改进把最后位置的条件接受率明显提高时，只有成功通过前面几位的请求才有机会得到这部分收益。若请求天然很短，或存在强制终止标记，尾部训练可能没有足够多的适用请求。反过来，若业务使用长草稿且前面几位接受稳定，尾部陡降会让验证器频繁计算最终被抛弃的位置。在目标验证接近带宽上限或推理批量很小时，减少目标调用的价值较大。目标验证已进入较高算力利用率的区间时，增加验证长度也可能增加显存读写、算力、队列和批调度开销。逐位置接受率和候选吞吐是构造这类因果链所需的两类证据。</p>
+<h3 id="section-3">1.2 位置绑定与隐状态暴露是两类不同失配</h3>
+<p>位置专用的 MTP 模块各自负责一个具体草稿深度。部署若按训练顺序使用这些模块，可用草稿长度受模块数限制。若只反复复用其中一个模块，模块训练时所见的上游状态与部署收到的状态来源不同。把不同深度的参数绑定，可以让同一模块在训练时访问来自自己上一步的输出。这解决了部分递推接口差异，但仍需检查作为注意力上下文的整段状态序列来自哪一层。训练时同一深度的状态通常整段并行计算，推理缓存则在大段已验证状态后逐渐接入不同深度的草稿状态。即便当前输入能在递推中对齐，其可见的前缀和尾巴也可能完全不同。</p>
+<figure><img alt="Figure 2：位置绑定、共享递推和隐状态暴露的区别" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/1.jpg"/></figure>
+<p>图 2 左侧分三层展示训练的计算路径，右侧让读者对照部署缓存中究竟有哪些状态。上层每一块颜色代表位置专用的权重。推理选项 A 按训练排布用到第三块后停止，选项 B 反复用第一块扩大长度，却把该块输出重新作为自己的输入，暴露到此前训练没有覆盖的情形。中层将三块替换为同色权重，同一个模块在训练时就有过递推使用。底层继续追踪其注意力缓存。第一草稿步在预填充得到的目标状态上工作，下一步的右侧多了一个橙色草稿状态，再下一步接上紫色状态，早期目标前缀仍保留。训练左侧的橙行和紫行各是一整行同深度的状态，并没有同样的色块交错。故障定位时可先检查哪个阶段产生了状态，再追踪实际请求读到的 KV 来自哪些阶段。只比较草稿层参数或当前 token 编号，无法确认已走到相同的注意力条件。这个底层差异正是本文用对齐采样干预的对象，后面所见的接受率变化要和参数共享造成的收益分开。</p>
+<p>这张图的前两层也说明了相同状态编号可能承载的含义不同，例如第二段专用权重总是看第一段产生的状态，共享权重则在第二次、第三次都要处理它自己推进后的输入。在故障复现里可以同时比较短展开时入口层是否仍接收已验证状态，以及超过训练展开范围后的输入来源。只有后半段掉得快时，需要再看缓存是否加入了与训练不同的深度，避免把早位联调正常误认为完整序列正确。这给后续比较 Figure 5 的分配权重与 Figure 12 的逐位曲线建立同一词汇。此处也不能简单把部署不匹配理解成缓存长度不足，因为目标前缀长度没有改变，真正变化的是尾部的生成路径和状态类型。</p>
+<p>进一步地，真实推理的移位嵌入也会变。目标验证会认可某一开头 token，之后由草稿器输出第二、第三个 token，可能连续走上与训练真值序列不同的轨迹。若离线一直使用正确的文本，草稿器在形成递推状态时所见的下一个词嵌入更干净。本文的混合主要干预注意力吃到的隐状态，随机截断则干预词嵌入与状态路径的信用分配。两者仍使用 teacher forcing。这一限制决定应拿混合方法近似训练状态暴露的代价来衡量其作用，线上若出现长串非贪婪分叉，还得额外验证输入 token 分布。</p>
+<h3 id="section-4">1.3 直接模拟的训练开销</h3>
+<p>训练期测试 TTT 从每个位置各自模拟续写。每个续写分支需要看到共享的目标前缀和自己的递推尾部，不能读取别的分支未来状态。下式概括某个起点的上下文：</p>
+<div class="math-display">$$
+\mathcal C_t^d=[h_0^0,\ldots,h_t^0,h_t^1,\ldots,h_t^{d-1}].
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$t$</span> 是最后一个可用的主干前缀位置，<span class="math-inline">$d$</span> 是当前续写轮次，<span class="math-inline">$h_i^0$</span> 来自目标主干，<span class="math-inline">$h_t^r$</span> 来自以同一起点递推的第 <span class="math-inline">$r$</span> 个草稿状态。方括号描述注意力允许读取的状态序列。对长度为 <span class="math-inline">$N$</span> 的训练段并行跑每个续写起点时，第 <span class="math-inline">$d$</span> 轮的 <span class="math-inline">$N$</span> 条查询面对 <span class="math-inline">$dN$</span> 个候选键，稠密遮罩可以增长到 <span class="math-inline">$N	imes dN$</span>。生效的连接比这个矩形稀疏，实际内存受实现、分片、掩码表示和激活寿命影响。图 12 的显存测量因此应限定在作者的 ModelOpt 实现。显存曲线检验两种训练路径在特定后端的资源占用，不能仅由这个形状推算所有稀疏实现的差距。</p>
+<p>在系统视角，草稿训练要拟合的是目标给定某前缀的分布；前缀本身又受到草稿策略和接纳规则影响。TTT 在状态层模拟该前缀，成本较高。另一个方向是用已经产生的训练状态构造附近的分布，让训练计算图仍按普通因果序列运行。本文的对齐索引提供了使用这个近似的前提：只有预测目标完全相同的表示才适合放入同一个状态备选集合。常规增加训练步数也能提供更晚阶段的监督，训练深度、部署草稿长度和验证器每步的序列宽度需要同时记录。把这些变量锁住之后，才能知道改进来自换了状态输入、改变反向图，还是多训练了几步。</p>
+<h2 id="section-5">2. 方法</h2>
+<h3 id="section-6">2.1 对齐同一预测目标并采样</h3>
+<p>对输入文本的第 <span class="math-inline">$t$</span> 处，目标主干的输出用于预测下一 token；MTP 第一步从这份预测状态和移一位的真实 token 嵌入出发，尝试预测再下一位。递推到第 <span class="math-inline">$d$</span> 步时，前一状态的时间轴和真实 token 嵌入相差 <span class="math-inline">$d$</span> 个位置。作者用如下紧凑写法表示每一次调用，式子省略了该阶段注意力可见的更早上下文：</p>
+<div class="math-display">$$
+h_t^d=M_{\theta_d}(h_t^{d-1},e_{t+d}),\qquad e_{t+d}=E(x_{t+d}),\qquad \text{target}=x_{t+d+1}.
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$M_{\theta_d}$</span> 是第 <span class="math-inline">$d$</span> 步多 token 预测模块，<span class="math-inline">$h_t^{d-1}$</span> 来自前一深度，<span class="math-inline">$e_{t+d}$</span> 是输入嵌入，<span class="math-inline">$E$</span> 为共用查表映射，<span class="math-inline">$\text{target}$</span> 表示此位置的预测目标。<span class="math-inline">$\theta_d$</span> 可按深度独立，也可共用同一组参数。训练阶段本式中的 <span class="math-inline">$x_{t+d}$</span> 来自真值，验证时草稿步接到的可能是之前拟出的 token。索引的偏移必须保留，直接拿直接交换同一横向位置的状态会把监督目标一起换掉。</p>
+<div class="math-display">$$
+\mathcal A_t^{\le d}=\{h_{t-r-1}^{r}:r\in\{0,\ldots,d\}\},\qquad \widetilde h_{t-1}^{d}\sim\operatorname{Uniform}(\mathcal A_t^{\le d}).
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$t$</span> 在此表示希望预测的 token <span class="math-inline">$x_t$</span> 所在位置，<span class="math-inline">$r$</span> 枚举已算出的阶段，<span class="math-inline">$d$</span> 是可用的最大深度。<span class="math-inline">$h_{t-r-1}^{r}$</span> 采用不同输入位置与深度，但预测目标都是 <span class="math-inline">$x_t$</span>。<span class="math-inline">$\mathcal A_t^{\le d}$</span> 是已经可用的对齐来源，<span class="math-inline">$\widetilde h$</span> 表示重新挑选后的特征。真实训练需要遵守边界，只从该位置有效来源采样。标准 HSM 按位置选择一个已有状态，既不重新运行目标模型，也不为每一个前缀另开一条注意力轨迹。</p>
+<figure><img alt="Figure 3：同一 token 目标的隐状态集合与采样路线" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/2.jpg"/></figure>
+<p>图 3 左侧共有三行，最上行来自目标模型，第二、三行由不同草稿步生成。蓝框沿左下到右上排列，体现同一目标需要在不同的深度下回退不同的位置。具体到示例，目标模型在 <span class="math-inline">$t-1$</span> 的状态、第一步在 <span class="math-inline">$t-2$</span> 的状态，以及第二步在 <span class="math-inline">$t-3$</span> 的状态，最后都预测 <span class="math-inline">$x_t$</span>。图右把三个值交给采样器，然后将一个选中的值交给普通 MTP 层。其他位置可以选择不同来源，因此整段序列包含一排深浅不同的状态。草稿器看到这些状态通过同一因果注意力参与计算，训练仍是原有的序列布局。每个候选已经由前一阶段算过，而且可能已经受更早一次混合影响，故深层特征能累积结构误差。这里采样的是对齐状态来源；真实词嵌入仍提供给模块。复现时应该用一个有明确真值下标的短序列核对 gather 索引，并检查头部不足以从所有深度采样时的处理。仅验证输出张量维度正确，可能漏掉预测目标错位这个更隐蔽的错误。</p>
+<p>图中同一行的相邻方框对应不同预测目标，错误地从横轴当前列取三行会混用时间偏移。实现可以从目标索引反解状态下标，先在单步情况下做一个无混合与固定来源逐 token 对照，再验证默认采样在不同深度覆盖率是否符合预期。由于训练例可能拼接多段文本，真实边界不能让深层备选跨越前一段。这个图并未构造推理时离散错误 token 的完整转移，部署地址中的多步 KV 只是它希望近似的分布。实作时还需分别记录首位状态经目标前缀送入、后位使用递推状态的两条数据路径，避免误从采样阶段继续访问目标主干中间特征。</p>
+<p>作者还比较指数稀疏替代 HSM-ESR。它从目标序列开始，每步按深度递减的比例选位置，并把当前对齐后的草稿状态写回这些位置，其余位置保留已有的混合结果。均匀分层采样每步重新从对齐池选来源，ESR 只更新不同大小的局部位置。两者都想让一条训练序列同时读到几种深度，但来源比例和输入间相关性不同。统一采样结果略高于同一消融中的 ESR，同时实验显示某些公开尺度下 ESR 更接近 TTT，应把它作为依模型和训练预算选择的变体。</p>
+<div class="math-display">$$
+\widetilde h_{t-1}=h_{t-1}^0+m_t(h_{t-2}^1-h_{t-1}^0)=h_{t-1}^0+m_t\eta_t .
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$m_t\in\{0,1\}$</span> 标记是否选择第一步草稿状态，<span class="math-inline">$\eta_t$</span> 是同一目标下草稿状态和目标状态之差。选真实目标时使用原值，选草稿时加上来自实际草稿器的误差，而非独立高斯扰动。高深度样本中该差值可能体现上下文、路由和历史误差耦合。状态混合对图中的位置施加这种结构扰动，可以在训练期检查草稿器是否依赖过于干净的特征。</p>
+<h3 id="section-7">2.2 随机截断状态与嵌入梯度</h3>
+<p>未截断训练会让后续各步的误差顺着递推向前回流。对于先独立考虑第 <span class="math-inline">$j$</span> 步的参数，后置阶段 <span class="math-inline">$d$</span> 的损失梯度可写为：</p>
+<div class="math-display">$$
+\frac{\mathrm d\mathcal L_d}{\mathrm d\theta_j}
+=\frac{\partial\mathcal L_d}{\partial h^d}
+\left(\frac{\partial h^d}{\partial h^{d-1}}\cdots\frac{\partial h^{j+1}}{\partial h^j}\right)
+\frac{\partial h^j}{\partial\theta_j},\qquad j\le d.
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$\mathcal L_d$</span> 为第 <span class="math-inline">$d$</span> 步的本地损失，<span class="math-inline">$h^j$</span> 是第 <span class="math-inline">$j$</span> 步的完整状态序列，<span class="math-inline">$\theta_j$</span> 为该步的参与参数。括号表示跨状态的雅可比连乘，<span class="math-inline">$j=d$</span> 时为空乘积。参数共享时，同一张权重会收到多个 unroll 位置贡献，保留各本地项。前几步可能因此同时服务于自身预测和多步之后的状态质量，两种训练诉求在关闭目标真值条件后未必都成立。公式显示可以用门控只截断其中一条状态边。</p>
+<div class="math-display">$$
+\operatorname{sg}(x)=x,\qquad
+\frac{\partial\operatorname{sg}(x)}{\partial x}=0,\qquad
+\widetilde u_t^d=(1-z_d^h)u_t^d+z_d^h\operatorname{sg}(u_t^d),\quad z_d^h\sim\operatorname{Bernoulli}(p_h),\ d\ge2 .
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$\operatorname{sg}$</span> 保留前向张量，反向导数为零。<span class="math-inline">$u_t^d$</span> 是真实送入第 <span class="math-inline">$d$</span> 步的隐状态，已启用混合时它就是采出的值。<span class="math-inline">$z_d^h$</span> 是该阶段该微批的一次标量抽样，全批位置共享，<span class="math-inline">$p_h$</span> 是截断概率。第 1 步收到目标主干输出，于训练和推理均可见，所以此处只从第 2 步抽样。当 <span class="math-inline">$z_d^h=1$</span>，本损失对该输入路线的雅可比为零，当前模块应用、预测头和其他未断边依旧参加反传。先混合后截断会一并截住经由所选隐状态源返回的梯度，即使那个源恰好是主干状态。</p>
+<div class="math-display">$$
+\widetilde e_{t+d}=(1-z_d^e)e_{t+d}+z_d^e\operatorname{sg}(e_{t+d}),\qquad z_d^e\sim\operatorname{Bernoulli}(p_e),\ d\ge1 .
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$z_d^e$</span> 独立控制嵌入输入的反传，<span class="math-inline">$p_e$</span> 是嵌入路径截断概率，<span class="math-inline">$e_{t+d}$</span> 是移位后的真实词嵌入。第 1 步也参与抽样。这个门作用在归一化与融合投影之前，嵌入表仍收得到主干语言目标和其他非截断路径传来的梯度，归一化与投影仍随当前步学习。作者默认 <span class="math-inline">$p_h=p_e=0.3$</span>，两路线分别抽一个 Bernoulli 标量。</p>
+<figure><img alt="Figure 4：两条 HSGD 路线的前向保留与反传截断" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/3.jpg"/></figure>
+<p>图 4 实线是实际前向，虚线画损失回传。上半部第三步产生同一份输出和同一份本地损失，向第二步输出返回的路打开，继续去第一步的路被关。两个输出依旧能被下一阶段读到，故开关本身不会改变当前 batch 的前向值。下半部左右两支都是同一个嵌入表提供移位词特征，嵌入路径断开的右支仍保留从损失到模块本身的虚线。参数共享使被多次使用的模块聚合许多路径：一个用法中截断从前一隐状态返回的梯度，另一个用法的本地梯度也能更新同一参数。因此不能用共享参数梯度总体是否非零来验收关闭效果。应在通过与截断两组抽样上等值比较前向，分别读前一状态、当前模块、归一化和词表的梯度。作者据此把 HSGD 当作训练信用分配的正则化。较早草稿位置获得改善是观察结果，论文没有在线请求证据用来进一步确认是梯度竞争强弱或其他训练因素造成。</p>
+<p>上图开关也会改变相同参数同时收多步梯度的结构；在未启用 HSM 时，第三步对第二步的梯度可继续到第一步，启用 HSM 时有些输入可以绕过紧邻上游。图中看见断边不代表另一条通路也断开。工程排查可对输入调用 retain-grad，再使用同一个微批的循环抽样记录层内梯度范数。把每步损失继续计算的要求同时写进单元校验。若观察到断边时第三步损失直接消失或前向 logits 变化，应检查是否意外屏蔽整个分支。论文只改变从局部损失传入上游的路径。</p>
+<h3 id="section-8">2.3 联合训练和冻结主干增强</h3>
+<p>联合训练中，目标语言损失和 MTP 的各位置损失共同更新底座与草稿。作者用一阶开关控制是否在某时刻加入两步监督，推导好后可从初始化或一个延后检查点开始。其比较固定总预训练预算，底座一直处于可训练状态。草稿监督启用后，任何新增梯度都要通过固定结构的前向和更新配置解释。</p>
+<div class="math-display">$$
+\mathcal L(a)=\mathcal L_{\rm LM}(a)+\frac{\lambda_{\rm MTP}(a)}2\left(\mathcal L_{\rm MTP_1}(a)+\mathcal L_{\rm MTP_2}(a)\right),\quad
+\lambda_{\rm MTP}(a)=
+\begin{cases}
+0,&amp;a&lt;a_{\rm act},\\
+1,&amp;a\ge a_{\rm act}.
+\end{cases}
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$a$</span> 为训练更新，<span class="math-inline">$a_{\rm act}$</span> 是 MTP 启用时刻。<span class="math-inline">$\mathcal L_{\rm LM}$</span> 对目标主干作语言建模，两项 <span class="math-inline">$\mathcal L_{\rm MTP}$</span> 分别监督两个递推位置。这个开关用于 §6.2.2 固定 1T token 的预训练对照，并非后续各实验的统一权重值。冻结增强走另一条配置：从已经有 MTP 的底座开始，目标主干、共享嵌入和输出头冻结，继续更新草稿，用固定目标 logits 做蒸馏并加入 HSM，以此保留验证模型和输出分布。前者的学习信号可以让主干特征适配草稿，后者只给独立的推理模块做校准。两种模式在图表中不能按同一种训练改动计数。</p>
+<div class="math-display">$$
+D_{\rm KL}(p\|q)=\sum_v p(v)\log\frac{p(v)}{q(v)},\qquad
+1-\sum_v\min\{p(v),q(v)\}=\tfrac12\sum_v|p(v)-q(v)|.
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$p$</span> 是固定目标在当前条件下的词表分布，<span class="math-inline">$q$</span> 是草稿分布，<span class="math-inline">$v$</span> 遍历 token。左式是前向 KL 的分布目标，右式从两者概率质量的重合度来理解 LK 一类接受率目标。相同条件位置计算两分布时，重合更大有利于拒绝采样；贪婪核验的约束主要是最高概率下标一致。模型级一整轮 AL 还取决于后续位置、长度及不同请求归一方式。论文的冻结增强配方对不同模型选 KL 或 LK，不能将每个模型增强效果都解释成某种损失单独获益。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 联合预训练的设计选择</h3>
+<p>SPEED-Bench qualitative 汇总 18 个公开来源、覆盖 11 个语义域。作者在 vLLM 上生成，输出上限 4K。除特殊说明，草稿长度为七，温度零采用贪婪草稿，温度一主要采用概率草稿。AR 与 AL 的分母有区别：</p>
+<div class="math-display">$$
+\operatorname{AR}_i=P(A_i\mid A_1,\ldots,A_{i-1}),\qquad
+\overline{\operatorname{AL}}=\frac1{|\mathcal R|}\sum_{r\in\mathcal R}\operatorname{AL}(r).
+$$
+</div>
+<p><strong>符号解释：</strong> <span class="math-inline">$A_i$</span> 指第 <span class="math-inline">$i$</span> 个草稿 token 被接纳，前面均已通过时第 <span class="math-inline">$i$</span> 位才有效。公开的 AR 将各请求的符合条件 token 合池；<span class="math-inline">$\mathcal R$</span> 是请求集合，平均 AL 对各请求等权。<span class="math-inline">$\operatorname{AL}(r)$</span> 是请求每次目标核验所产出的平均 token 数，包括目标生成的额外 token。从 pooled AR 按前缀连乘推导出来的值，可能无法还原论文逐请求的 AL 均值。本文的 5.57 等值也不能直接读成接纳 5.57 个草稿 token，或作为部署吞吐倍数。</p>
+<figure><img alt="Figure 5：两种参数分配与训练深度如何改变接受曲线" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/4.jpg"/></figure>
+<p>图 5 固定 Nano 风格主干，横轴为测试草稿位置，纵轴为同一轮验证已通过前位后的条件接受率。灰色独立参数曲线的开头并未明显掉队，但到第三位以后剧烈下滑，到第六位只剩约十几个百分点。共享两步和共享三步在后位均保持约七成半，差距比各自和独立权重时的差距小得多。这组结果先给出了使用共享草稿器的理由，再说明在这种联合预训练设定里，把监督从两步加到三步的收益边际有限。两条共享曲线在前几位也不完全重合，部署时若只发送一个或两个候选，高位曲线的分离对该流量并不产生直接收益。灰线的异常衰减还要联系图 2 的路径约束：独立参数在短训练展开之后，面对更长部署草稿不能持续使用同样的位置专用前驱。比较任何 HSM 的增幅时，应先固定本文使用的共享参数结构，否则尾部的大幅变化也可能主要由权重绑定造成。图中一共有六个点，不应和后面统一的七候选或十一候选表格直接混合统计。估计共享的收益时还要记录独立参数对照如何在超过两个训练步的位置继续生成，不同重用方案会影响尾部衰减。图里没有列出所有独立权重部署方案，因此最低曲线应绑定该实现。对使用固定短草稿的系统，也可把第一位和第二位通过率的误差列在单独预算里，比较单步路线是否已经足够。若要证明共享会改善尾部，最强证据来自同一目标、草稿候选长度和前缀下的多步曲线，不能使用两个训练时长差异明显的检查点直接互比。</p>
+<figure><img alt="Table 1：共享权重和增加训练步各自的训练代价" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/5.jpg"/></figure>
+<p>表 1 用十六张 GB200 比较两步和三步，各列报告每次迭代毫秒数、吞吐与分配显存。两步下独立与共享分别为 2,899 和 2,883 毫秒，显存指标为 140.5 和 139.3 GB；三步两组分别为 3,168 和 3,175 毫秒，分配 152.3 和 150.1 GB。共享两步若改到共享三步，单次迭代多 292 毫秒约一成，分配显存多 10.8 GB。表中的 TFLOP/s 变化较小，说明即便单位硬件时间看起来仍较饱和，执行更多展开也需要更长一步。共享引入的收益体现在草稿尾部更稳定，吞吐成本不能只看是否重复使用权重。此处的显存数来自 Nano 联合训练的峰值分配口径，与另一组 Qwen EAGLE 预留显存测试的口径，以及线上草稿占的显存，都需要分别理解。工程上优先比较相同更新、相同 token 配置下是否愿意用增加的训练时间换尾部质量。读表时，三个瓶颈可能在不同运行设置主导：执行耗时、每卡峰值显存和预估硬件吞吐。两步共享的吞吐数字为 648，三步共享是 662 TFLOP/s，但后一行真实迭代仍慢约一成。若在容量相同的服务机器复现，训练端更短的展开未必给部署复杂度降阶，因为共用参数仍能生成多个候选。相反，显存接近物理上限时，三步方案可能迫使更低的训练 microbatch，改变总用时。该组使用 TP 为 1、专家并行为 16、微批为 2 且进行四步累积；迁到不同并行模式时应同步保留每步有效样本、上下文与重计算配置。这样才可以把吞吐、每步耗时和峰值资源统一到可比训练预算。</p>
+<figure><img alt="Figure 7：总预算固定时，提前或延后启动两步监督" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/6.jpg"/></figure>
+<p>图 7 左两图分别给两次草稿展开的交叉熵，右两图给同阶段与目标模型的 argmax 一致率。横轴是累计预训练 token 数，着色图例对应从初始化、或到更新 60k、90k、120k、140k 后启用。延后组的曲线在开关打开处出现上升或下降的快速变化，之后仍需要赶上更早训练的轨迹。放大的末段表明，到了 1T token 端点，晚启组依然没有完全追平。表 2 记录从初始化组两步损失 1.70、1.80，一致率 82.89%、78.56%，到 140k 才启用组则为 2.08、2.47 与 72.63%、62.90%。右图的分母是 teacher-forced token 下的 argmax 一致率；部署需要在自身递推状态与嵌入下验证，这两组百分比无法直接相当。这里的总主干训练 token 固定，早开草稿使草稿监督拿到了更多训练 token，也让主干更早收到该信号，不能拆成独立的“前期样本比后期样本更有效”或“从始至终一定应该开启”结论。按相同样本和有效步数补对照，才可测单纯的启动时机。左边的小窗还揭示了即使曲线从十几或几十降到个位数后几乎重叠，最后一个区间仍需放大才好判断差距。报告不支持只用训练预测损失选择部署草稿。可以按启用之后的 token 数重新绘制一遍，再以训练起点以来的绝对 token 作另一张图，区分学习需要多少步与主干走到哪一步更适合作为教师。相同终点检查步时，还要看后启用主干是否获得了更长无辅助训练的时间。关闭草稿对照若有特别高的某项底座指标，可能会改变给线上验证器的选择。</p>
+<p>作者另从已发布 Nemotron 3 Nano 复制初始权重，比较额外 100B token 的冻结主干与同步共训。图 6 中共训曲线在八个位置更高，前三位的改善更明显。这组从成品起步、追加训练的对照与图 7 从零预训不同。把它放回推荐场景时，若目标模型对延迟和输出稳定性有严格上线契约，冻结增强允许共用既有目标验证器，而共训需要额外验证底座自身质量，不能由 AR 的改善替代。</p>
+<h3 id="section-11">3.2 端到端共训和草稿长度</h3>
+<p>四路从 Nano 风格的约 30B 总参、3B 激活模型相同初始化方案开始，短上下文后都继续执行 128K 序列长上下文训练，固定在后续 4,000 步检查点继续 SFT。长上下文继续训练约 67.1B token。HSM、HSGD、合用与标准共享草稿在相同阶段数、骨干、数据及优化条件下比较。文中两个正则化方案在短上下文、长继续训练与监督微调保持启用。这个对照适合回答训练技术的整体路径差别。</p>
+<figure><img alt="Table 3：共训加微调后的十一候选接受长度" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/7.jpg"/></figure>
+<p>表 3 汇总温度零、草稿长度十一时每次目标验证产出的请求平均 token 数。标准共享 MTP 为 5.19，HSM 5.57，HSGD 5.24，两者合用 5.47。相对标准，共训 HSM 的改善是增加 0.38 个产出 token，约 7.3%。原文图 1a 和附录给出位置曲线补充：HSGD 较有利于前几个候选，HSM 在尾部有更大的缓冲余量。二者共同使用会改变 HSM 所选状态得到的训练梯度，其平均数排序没有超过只用 HSM 的条件。用此表挑方案时，建议先记录线上草稿长度分布、解码温度和实际完成长度。短 JSON 或分类场景可能经常提前停止，长推理和程序生成才更有机会触达第九及更深位置。0.38 个单位如要进入预算评估，还要测每次额外草稿调用的成本及目标验证宽度随批量变化。共训附录在 1T 短预训练点比较 17 个公开任务，标准、HSM、HSGD 平均为 69.42、69.27 和 69.84；各单任务仍混合升降，底座行为保持需要独立逐域核查。这个设置中的十一候选是部署最大草稿长度，训练仅两步，说明能否外推到后位是最终测试对象。开头改善也会改变后位样本构成：第三位通过率上升后，第四位受试集合可能多出原先难的请求，第四位条件均值不一定同步提高。在线回放若要解释单条策略收益，应记录每个请求实际接受到第几位并做匹配比较。可以在两个部署长度分别复表 3，再把实际长度与 token 耗时作为联合坐标，查明模型递推质量的改善能在哪一个低延迟或高并发区间兑现。若每一位的概率有差别而截断得当，实际收益可能出现和均值相反的排序。</p>
+<p>这里的结论也区分模型路线。联合训练允许草稿目标改变语言主干，与针对冻结主干训练的草稿复用是不同系统选择。用户若现场已有目标模型部署版本，可先固定其权重、头部与采样器测试冻结版，再决定是否为共训版投入完整的目标模型验证预算。原文只控制范围内的结果，不含对目标版本切换后的生产运行规律。</p>
+<h3 id="section-12">3.3 冻结目标后的继续训练</h3>
+<figure><img alt="Table 4：五个模型在两种温度的冻结主干增强" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/8.jpg"/></figure>
+<p>表 4 按模型行展示原草稿与增强草稿的 AL，左右两组分别为温度零与温度一，最大候选均为七。Nemotron 3 Super 从 3.45 到 4.32、从 3.10 到 4.20。Nemotron 3.5 Super 为 4.29 到 4.72、3.79 到 4.61，Lightning 为 3.48 到 3.85、3.13 到 3.70，Ultra 为 4.39 到 4.58、4.10 到 4.55。DeepSeek-V4-Pro 的变化在两侧都最大，2.77 到 4.20，2.66 到 4.05。后者以 2.66 为分母计算得到约 52.2%。同期训练对各模型在数据配比、训练阶段数、初始化和 KL 或 LK 目标上有所不同，所以该数字适合被描述为完整冻结增强相对原草稿的最好结果。原有草稿接受曲线后面掉得陡，增强常有更大空间；Ultra 起点高，平均增幅较小。也因此 52.2% 增幅不能当作推理延迟降幅或只去掉 HSM 的相对代价。对 Nemotron 3 Super 和 DeepSeek-V4-Pro，增强用的是已发布模型检查点。另三个 Nemotron 把增强纳入正式训练流程，所以统一平均并不等于所有待部署模型能拿到同样的公开检查点。当前表叉看两个维度时，应先在每一行每一个温度内做自配对，再用实际流量中的模型权重汇总。即使几个模型各自改善，整体增加的 token 数仍由初始化 AL 和配比决定。尤其两种温度同时切换目标及草稿采样条件时，贪婪分母不能解释概率侧的正增益。跨配置的结果还说明检查点命名很重要。已经有目标服务的团队只需明确备份旧草稿，再沿相同重用接口回放新草稿，保留提前停止和拒绝路径的日志。模型冻结确保验收所用目标 logits 可以与旧部署做样本级一致性比较。只有这个证据成立，草稿前后差异才有稳定的生产回滚基线。</p>
+<p>在草稿长度拉到十一的单模型试验中，作者还对 Nemotron 3 Super 分领域给结果。表 5 的前后均值是 3.49 对 HSM 4.45、HSGD 3.85、合用 4.43。写作、多语言、RAG 一部分 HSM 与 HSGD 合用行优于单独混合，整体平均却仍低约 0.02，说明差别与请求的领域配比有关。深位包不包得住会随域、长度及目标蒸馏温度改变。类似趋势无法只通过超参名字提前判定，对服务必须逐类核查迁移。</p>
+<h3 id="section-13">3.4 从组合结果分离 HSM</h3>
+<figure><img alt="Table 6：固定 LK 蒸馏时，混合状态额外提高多少" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/9.jpg"/></figure>
+<p>表 6 对相同 Nemotron 3 Super、相同 10k 迭代与 LK 目标做单项消融。贪婪分组中只做蒸馏得到 3.83，加 HSM 得 4.22，论文报告增幅约 10.1%。概率分组从 3.58 到 4.02，论文报告 12.2%，用已四舍五入的显示值计算约 12.3%。行间使用同一种蒸馏和同一增强预算，这给出了较干净的 HSM 增量。图 10 进一步显示两种方案在第一位置接近，后来几步 HSM 走势更平缓；这与按目标对齐却跨来源选输入的设计相符。表 6 与表 4 的 4.32、4.20 属于不同配方。前者固定 LK，后者该模型用前向 KL 且处于完整增强配置。挑选本地基线时，不宜把作者公开增强与未增强的总差都视为一项状态混合奖励。独立实验可以固定训练样本、迭代数、目标输出分布温度及 rollout 来源，先复测两行差，再变训练展开深度。同个表中的两类采样仍应用两套分母。贪婪用最高概率是否一致，概率用拒绝采样决定前缀是否通过。用显示值相减得到每轮多产出 0.39 和 0.44 个 token，它们是均值差，既不代表每条请求都多一个，也不代表回退调用减少同样比例。对复现工程最直接的操作是保存一个之前已独立验证的 KD 草稿检查点，训练标签、教师 logits 和 loss 温度共享。换上状态混合时再记录 checkpoint 选择规则及运行过程中的状态来源分布，能检查剪切示例是否真的被送进注意力。后位曲线变平还可能影响较长请求的波动，建议同时保存尾部通过分布，给上线样本选择一个实际稳定的候选上限。</p>
+<p>展开深度在冻结训练中的作用也与从零预训不同。七候选、温度零时，Nemotron 3 Super 从两步 AL 3.78 到三步 4.04，再到五步 4.12 和七步 4.14。Lightning 分别是 3.59、3.71、3.75、3.77。文中记录 Nemotron 3 Super 第七位 AR 从约 0.47 到 0.71，Lightning 约 0.60 到 0.75，首位相对稳定。该现象为训练稳定尾部提供了另一项可调变量，增大深度会改变监督和混合状态池大小。需要像表 1 那样同时读资源，先找到能付出的训练迭代时间，再比较相同步时或相同总算力下的增量。</p>
+<figure><img alt="Table 8：蒸馏目标的收益取决于验证方式" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/10.jpg"/></figure>
+<p>表 8 由两款目标分成两组，每组分两种评估温度。Nemotron 3 Super 在贪婪时 CE 4.19、LK 4.22、KL 4.23，相差至多 0.04。温度一时三者是 3.82、4.02、4.09，KL 相对 CE 改善 0.27。Lightning 的温度零组排序微变，LK 的 3.76 更高，KL 为 3.74，CE 为 3.72；概率设置下 KL 3.62、LK 3.56、CE 3.30。贪婪核验看最高概率 token 是否一致，一个词表中其他元素的排序变化可能完全不起作用。概率核验关心完整概率质量的重叠，样本一个 token 的 CE 更难保存目标对替代答案的概率分配。表格给了这个解释的局部证据，也划定了范围：仅两款模型，且同分布目标的温度仍可再校准。训练前先确认目标服务用贪婪还是概率采样，再选蒸馏基线。作者还比较了训练响应来自原始数据或目标重生成的方案，on-policy 在该组表现更强，生成温度零和一的差距相对小，结论应按该配方复核。报告时可用温度当第一层分组、不同模型当第二层，再把训练损失选择独立于推理温度填写，避免把蒸馏温度与线上采样温度混淆。假如生产一条路线处理类型标签，另一条处理自然文本，同一模型即使支持两个温度也未必需要同一个草稿器。贪婪分支的首位对齐可以用小数据快速验证，而概率分支还要确认目标和草稿是否采用一致的采样过滤及重新归一结果。只有在分布前处理匹配时，人工计算的 KL 或概率重叠才对验证有意义。表 8 的排序也提醒按模型各选配方，例如 Lightning 的零温度列和概率列各有不同最佳训练目标。</p>
+<figure><img alt="Table 12：超过增强训练长度时的接受长度变化" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/11.jpg"/></figure>
+<p>表 12 的列是输入上下文长度，行是温度和增强与否的组合，模型固定为 Nemotron 3 Super。它采用 SPEED-Bench throughput 的输入切片衡量接受长度，即表里没有 GPU token/s。该增强训练以至多 8K 上下文为主。到 32K 切片时，温度零从 3.56 到 4.64，温度一从 3.19 到 4.43，提升幅度仍在 24% 至 38% 的报告区间内。1K 行对应温度零 3.39 到 4.24，温度一 3.03 到 4.07。32K 与 1K 虽各自都改善，但输入长度划分中的任务组成不保证相同，所以读法是每一列做前后对比，随后问改善在研究覆盖的更长输入内是否消失。它只展示一个模型到 32K。服务中即使草稿异构接纳保持，也要测更长前缀产生的 KV 占用、缓存命中及并发排队。把 throughput 命名误当实现吞吐指标，会把检查点的质量问题与系统延迟问题合并成一个虚假的数字。长输入切片还有一个单独的验证维度：上下文越长，模型预填充摊销和输出端单步预算的关系变化。32K 平均值更好并不能证明 32K 线上每个请求都值得用长草稿，因为某些客户在预填充完成前已经产生很长排队，或只需要一个短答案。应该用同一个长提示后续生成同样上限，比较显存峰值、已接纳草稿长度和端到端完成耗时，并单列目标是否命中缓存。只在同任务同输入先确认增强前后差值，再按 1K、2K、8K、16K 和 32K 汇总，能排除不同切片内容变化的影响。论文内部优先回答的是增强能否跨越训练上下文上限仍有效，额外的长度切片只延伸到该样本规模与测试范围。</p>
+<h3 id="section-14">3.5 EAGLE-3 方案的质量和显存</h3>
+<p>EAGLE-3 组对比普通 MTP、TTT、均匀 HSM 和 ESR，各用 V2 数据训练八个 epoch，每次前向展开四步。作者按同一评估 benchmark 上温度零的最高平均 AL 选检查点。因此这些表格能比较在同一评测上选出的模型，但没有独立留出选择之后的性能估计。五个目标里，普通 MTP 只对前三个有值。</p>
+<figure><img alt="Table 14：五款 EAGLE-3 目标各自的训练处理对照" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/12.jpg"/></figure>
+<p>表 14 上部展开十一域，下方三行给不同验证和草稿策略的聚合。Llama 3.1 8B 贪婪温度零下 TTT 3.58、均匀 HSM 3.51、ESR 3.57；温度一且概率草稿时 TTT 2.75、均匀 HSM 2.41、ESR 2.71，均匀 HSM 出现明显落后。Qwen3 8B 温度零的 TTT 3.43、HSM 3.37；温度一且概率草稿为 3.01 对 2.92。Qwen3.5-122B-A10B 则在作者所报三种聚合条件下由混合方法领先，例如温度零从 TTT 2.82 到 HSM 3.20，ESR 3.23。GPT-OSS-120B 有一组概率采样下均匀混合微领先，Qwen3-235B 几组总体略落后。同行只比较相同主干组。对系统决策来说，应拿实际负责线上返回的温度与草稿策略对应的那行决定是否存在质量代价。先读域分数，也能看到同一总体在编程、推理等业务权重变化时的不同含义。原文称多数设置接近 TTT，表格保留了一个值得复测的较大落后案例。作者在这个基准选择的是温度零平均最佳的 checkpoint，所以表下温度一行还能检查同一选点的另一种使用性质。概率下的反例值尤其应在部署对照中留出。若改为用概率分组挑选 checkpoint，得到的排序可能不同。面对 HSM 和 ESR 相差很小的模型，如果有保守成本约束，可先做展开深度相等的独立评测，再看同硬件中两种采样路径的峰值压力。不宜跨模型填空：GPT-OSS 与大 Qwen 的 MTP 原始值缺失，图 12 也没有这些基线。评估协议若固定原始模型分布，已公开的 TTT 和 HSM 相对关系仍可用于优先筛选目标，正式部署要按用户真实请求来补。</p>
+<figure><img alt="Figure 12：五组逐位置接受曲线与 Qwen3 训练资源" loading="lazy" src="../assets/images/nvidia-hsm-det-tail-drafting/13.jpg"/></figure>
+<p>图 12 前五幅都是温度零，横轴是验证器考虑的草稿位置，纵轴是条件 AR。Llama 图右侧 HSM 可保持较高尾部，但 TTT 在早位可能更优，最后汇总由表 14 给出。Qwen3.5 大模型的 HSM 早位明显高于 TTT，即使个别尾位置交叉，前部累积通过率仍会影响 AL。右下是 Qwen3-8B 在 ModelOpt 中的每 GPU 峰值预留训练显存，横轴为训练展开深度。四步 TTT 70.3 GiB 对 HSM 36.3 GiB，HSM 低约 48%；八步 TTT 197.2 GiB 对 HSM 43.9 GiB，距离扩大。该曲线的显存包含 allocator 的预留，不等于当前激活和参数的精确实占，图中也没有把八步新资源点配到独立服务质量。若要比较端到端训练速度，仍应看到相同 token 预算的运行时间和达标后的训练成本。这里节约的资源来自用常规序列内采样复用已算状态而非模拟每个前缀的全部分支，显存空间可以在受限机器上用于可运行的批量和更深训练。部署的草稿层数、权重、KV 工作方式仍属独立设定。同图的六个面板不能沿着一条共同的横轴解释。前五块的七代表推理时第七个候选，最右下的八代表训练阶段展开八次。若把二者都看成同一个深度，会误以为八步显存结果配有八候选接纳质量。作为适配实验，可固定四步训练和七候选评估以重做论文口径，然后用八步相同训练 token 补一个成对的质量对照。对后端还要分别记录 reserved 与 allocated，并把 KV、激活和权重随步长增长的情况单列。有外部稀疏遮罩实现时，可从同一批输入观察 attention 中间态的峰值变化，判断确实有多少是训练路线选择、多少来自当前 kernel 和内存分配。</p>
+<h2 id="section-15">4. 总结</h2>
+<h3 id="section-16">4.1 技术判断</h3>
+<p>论文最能支持的因果链是，从生成第几步的状态入手检查草稿尾部，先通过参数共享确认普通递推接口能长展开，再通过 HSM 输入有结构的多来源扰动，最后拿同一验证器上的位置曲线和平均产出检验效果。HSGD 则提供了另一种可复核控制，局部梯度可以截断而当前前向和位置损失仍保持。两条路径在部署时无需额外模块，但训练效果随位置和主干变化。在 核心指标为在线 P99 或成本时，本论文的可迁移工件是逐位置条件接受与每次产出的联合诊断，不直接提供线上性能答案。</p>
+<p>生成式推荐、短搜索字段和结构化内容理解更适合先对实际合法序列重放。若约束让 SID 第一层概率尖，后层在细类目变宽，草稿器的受益位置可能与通用聊天不同。可以按同请求、候选过滤、目标模型版本和采样规则，先测首位命中，再看后几位发生过验证的次数，区分尾部真正改善与前位让更多请求触达尾部。前者说明状态混合调优有效，后者说明训练或策略先调整了前面的草稿质量。</p>
+<h3 id="section-17">4.2 局限</h3>
+<ul>
+<li>状态混合保留真实词嵌入，分布近似集中在同目标的隐状态来源。概率采样在长序列形成的不同 token 历史仍需要独立验证。相关性或状态尺度也可能因底座结构和 tokenizer 变化。</li>
+<li>HSGD 对每微批共享一个随机门。同步批大小和梯度累积方式变化会改变统计条件。罕见任务和多样本异步服务若受影响，需要在各任务使用的真实长度下检查。</li>
+<li>冻结主干增强的跨模型数据在训练目标、响应来源及预算上不同。最大值来自 DeepSeek-V4-Pro 的增强前后；精确归因应看同模型固定 LK 和训练步的直接消融。</li>
+<li>TTT 与均匀混合的显存差来自特定 ModelOpt 路径与预留统计。换用不同后端、稀疏实现、重算策略或分布式配置后应实测。选点沿用本 benchmark 的温度零分数，也限制了对未见任务的预测。</li>
+<li>模型级接受长度不含墙钟、调度或全部端到端资源证据。长输入表仅为一个目标的 1K 至 32K 切片，长上下文的真实并发与交互延迟仍缺直接对照。</li>
+</ul>
+<h3 id="section-18">4.3 后续复现</h3>
+<ol>
+<li>固定一个目标检查点、相同训练输入和蒸馏温度，用同样的迭代量测 KD、KD+HSM、KD+HSGD 和两者合用。保留每个位置的尝试次数、通过率、校正 token、停止分布和逐请求 AL，确认哪一批流量真能用到尾部收益。</li>
+<li>用短合成序列对齐 <span class="math-inline">$x_t$</span> 的隐状态来源，分别记录正常前向、强制断一条状态边、强制断一条词嵌入边。对冻结与共训分别验梯度，仅当部署草稿和目标端的状态缓存也按同一契约构造时，再进入真实请求回放。</li>
+<li>对固定目标和 GPU 实施低并发、目标高利用率和多租户三种复放，按返回长度与候选合法规则分层，报告每秒生成、校验调用次数、P95/P99 和内存。重新以独立校准集选 checkpoint，再在留出流量比较 HSM、ESR 与 TTT。</li>
+<li>若出现如 Llama 概率采样行那样的质量掉点，先同后端核验候选分布重叠、不同温度和长度的切片，再对照更浅训练下资源差是否足以抵消。这样可以在保持目标分布校验契约的前提下缩小生产备选。</li>
+</ol></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
