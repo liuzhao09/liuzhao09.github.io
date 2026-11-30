@@ -1,0 +1,170 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>HPD：物品间双向、语义 ID 内保留层级的生成式推荐 | liuzhao09</title>
+<meta content="把物品间双向建模与残差语义 ID 内部前缀约束分开，检验掩码形式对目录内生成的影响。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / hpd-hierarchy-preserving-diffusion-recommendation</p><h1 class="paper-title">HPD：物品间双向、语义 ID 内保留层级的生成式推荐</h1><p class="paper-dek">把物品间双向建模与残差语义 ID 内部前缀约束分开，检验掩码形式对目录内生成的影响。</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">离散扩散</span><span class="tag">生成式推荐</span><span class="tag">2026-12-01</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>Meta</dd></div><div><dt>记录日期</dt><dd>2026-12-01</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 下一物品生成的两个条件空间</a>
+<a class="toc-l2" href="#section-3">1.2 从独立随机遮盖到结构化训练样本</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 残差语义 ID 与两层依赖</a>
+<a class="toc-l2" href="#section-6">2.2 前缀保形的遮盖与重建</a>
+<a class="toc-l2" href="#section-7">2.3 扩词表后的两阶段训练</a>
+<a class="toc-l2" href="#section-8">2.4 目录前缀约束与束搜索</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 数据规模、候选空间与判分</a>
+<a class="toc-l2" href="#section-11">3.2 LLaDA 与 Qwen3 的八十亿级对照</a>
+<a class="toc-l2" href="#section-12">3.3 Dream 与 Qwen2.5 的七十亿级对照</a>
+<a class="toc-l2" href="#section-13">3.4 只训练词表与后续全参数训练</a>
+<a class="toc-l2" href="#section-14">3.5 效率、波动与失误证据的范围</a>
+<a class="toc-l1" href="#section-15">4. 总结</a>
+<a class="toc-l2" href="#section-16">4.1 直接可复用的设计</a>
+<a class="toc-l2" href="#section-17">4.2 局限与跟进</a></nav><article class="article markdown-body"><h1>HPD：物品间双向、语义 ID 内保留层级的生成式推荐</h1>
+<p>Katherine Tieu、Dongqi Fu、Si Zhang、Hanqing Zeng、Chenglin Wei、Yinglong Xia、Hong Li 和 Jingrui He 将掩码离散扩散用于残差语义 ID 上的下一物品推荐。一作署名 Meta 与伊利诺伊大学厄巴纳－香槟分校，论文注明研究在 Meta 完成。arXiv 首版于北京时间 2026 年 11 月 27 日提交，列入美东 11 月 30 日公告，12 月 1 日核对原文与摘要页。原文与摘要页未见独立本文代码，未核验可复现实装。本文按 arXiv 预印本解读。<a href="https://arxiv.org/abs/2611.37093">arXiv:2611.37093</a></p>
+<p>论文把物品历史的上下文关系与一个物品内部的层级关系放在同一条输入序列中。HPD 在训练时控制一个物品可以露出哪一段代码，在预测时沿当前商品目录允许的路径补全下一物品。</p>
+<p><strong style="color:#c2410c">自回归分解沿着残差语义 ID 的粗到细顺序生成，同时把因果顺序施加给不同物品。对展平的序列直接采用独立掩码，又可能遮住较粗的组件却显露依赖它的较细残差代码。如何在利用双向物品上下文的同时，保留残差语义 ID 内部已有的层级依赖？</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 下一物品生成的两个条件空间</h3>
+<p>序列推荐的输入是用户已经发生的物品交互，测试目标是之后的一个真实交互。一个常见实现用独立的数值 ID 取得历史物品向量，序列编码器聚合它们，随后给候选物品打分。生成式推荐把输出改成词表上的一段离散码。以 TIGER 路线为例，物品内容先被编码，再经量化得到较短的代码序列，生成器依次预测代码，最后在目录中查回对应物品。目录更新、离散表示质量和生成器训练从此构成一条链：目录定义哪些组合存在，离散表示决定哪些物品共享分支，模型负责把用户熟悉的历史模式投影到合适的分支。论文考察的是这条链中掩码训练怎样利用已经量化的表示，以及测试如何保持合法的目录路径。</p>
+<p>残差量化把剩余误差交给后续码本。第一层只保留最粗的近似，第二层在减去第一层质心后进行下一次选择，第三层进一步收紧近似。每一层都有单独的词表，数字索引相同也不会共享词义或输入行。一个后层 token 可以在许多粗层前缀下出现，所指代表的是该层的残差方向。这个 token 独自出现时依然可以携带统计线索，甚至有助于猜中粗码，然而模型在实际为未知目标补第一个 code 时还没有这个线索。训练若大量看见这样的条件组合，就可能在正在优化的条件分布与推理要查询的条件分布之间引入差异。作者用“泄漏”描述的是同一个被破坏的 SID 内部条件信息倒序显露，和数据切分阶段把测试标签写进训练数据是不同的问题，实验里的离线拆分仍需独立审查。</p>
+<p>跨物品的时间顺序承担另一个职责。按时间记录消费、浏览或购买有助于表示意图如何转移，输入展平也仍保留位置。采用全自注意力后，训练中的历史物品掩码可以利用其前后其他物品做恢复，不必把同一个历史位置人为限定成只能看更早发生的事件。比如一本教学材料前后的练习工具可以共同解释中间被遮住的工具，即使用户测试时实际要预测的是所有已知历史之后的另一个物品。训练时利用输入序列内部可见的后置位置和服务时读取未知未来是两件事。只要历史截断和真实下一物品构造正确，推理会把测试目标三个位置都初始化为掩码，模型看到的仍是请求时已经有的历史与自己刚刚生成的前缀。</p>
+<p>基线的 AR 分解有一项值得保留的性质：每个输出可在已生成前缀下解释，而且天然能用前缀树过滤无效扩展。它的因果可见性会阻止第一个物品表示读取稍后物品。目标位于扁平序列末尾，AR 对该目标同样可以访问全段历史。作者的主张因此需要读得具体：差异来自整个序列的表示学习与监督组织方式，及训练过程中的多个重建位置。单看推理最后一个物品能读取多少个历史 token，不能直接证明双向上下文优势。要形成因果证据，还需要相同预训练初始化和相同预算下的注意力消融。BERT4Rec 也使用双向恢复，但它按一个位置代表一个完整物品，缺少这里要控制的同一物品多个残差层暴露顺序。</p>
+<h3 id="section-3">1.2 从独立随机遮盖到结构化训练样本</h3>
+<p>掩码离散扩散的“噪声”发生在词表上。一次训练先抽遮盖率，再把若干 token 替换成同一个特殊符号，网络用其余可读位置预测被遮盖的真值。它可以在一次前向里对很多位置给出监督。标准 MDLM 为每个位置独立抛掷 Bernoulli，其好处是同一比例下能观察多样的已知和未知组合。在三层 SID 上，第一层被遮、第二层可见等组合也会不断出现。换成常见的掩整件物品又会把前缀补全的情形抹去：模型反复看见全空目标，却要在推理的第二层和第三层使用已经生成的部分代码。HPD 在这两种选择之间采样物品级前缀长度，既构造完全看不见的目标，也构造带有一段合法前缀的目标，还允许一些邻近物品保持全可见。</p>
+<p>这里存在两种可能同时发生的收益。其一是训练与生成的单步条件更接近。推理每次输入都符合“可见部分连续在左、未知连续在右”，学习时也保持这种语法。其二是各层收到的监督数量变了。后层跟随被遮住的父层一同成为训练目标，同样的原始遮盖率下，第三层的掩码概率偏高。即使使用完全相同的骨干和训练步数，把指标差异一律归给先后顺序也会忽略这项重新分配。含层级约束与层级边际遮盖率相匹配但不约束形状的对照，才能继续区分这两条机制。</p>
+<p>已有扩散推荐工作展示了不同出发点。MaskGR 保留现有 tokenizer，只允许各层独立遮盖和不同恢复顺序。MindRec 用扩散模型先产生显著 token，后续细化类别层级与物品表示。DiffGRM 选择更换编码方式，使多个语义组件并行，另用在策略一致噪声把训练重点转向低置信位置。HPD 想复用现成残差 SID 和通用扩散骨干，因此讨论的是在层级客观存在时，训练可见性是否应显式尊重这套语法。若平台已有近似并行的离散编码，各层共同出现但不承担逐层残差的构造职责，引入严格前缀约束的理由就会弱一些。</p>
+<p>服务目录本身也给出了建模边界。对目录词表仅限制每个层级的合法 token，还可能组合出没有物品的路径。合法候选必须同时满足前面选出的完整前缀。模型分数与查目录属于两个步骤，同目录合法并不代表用户意图匹配，低概率前缀被裁掉后目录树也不会把相关物品补回来。反过来，如果粗码过于偏向热门类，束搜索有限宽度下可能让若干大分支耗尽整个候选预算。论文将同一目录约束写进 AR 与 HPD 的评估口径，因此合法率主要体现解码器规则，核心对比落在真实下一物品能否进入列表及其位置。这个设计也解释了为何主指标要横向读前三、前五和前十：一个设计可能带来更多覆盖，同时在头部排序上退步。</p>
+<p>最后，文中在两组近似参数规模的骨干上验证，八十亿选择 Qwen3 与 LLaDA，七十亿选择 Qwen2.5 与 Dream。选择两个家族有利于发现对模型的依赖，结果也确实不完全一致。每个骨干都有不同的预训练数据、目标与推荐训练序列打包。改掩码得到的可信反事实是同一个扩散骨干内的 HPD 对 MDLM。跨家族的 AR 对比反映整套配置能否给出更好的候选，无法单独量出全自注意力强于因果注意力的增益。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 残差语义 ID 与两层依赖</h3>
+<p>首先为目录内每件物品提取描述文本，再用固定文本编码器得到嵌入。RQ-KMeans 在每层给进入该层的向量找最近质心，随后把还未解释的部分传给下一层。初始残差向量等于编码器输出，本文取三层，每层码本大小为一千零二十四的配置在实验中称为 L3-K1024。下式合写原文式（1）至式（3）。</p>
+<div class="math-display">$$
+\begin{aligned}
+h_i&amp;=g_{\mathrm{enc}}(d_i),\qquad r_i^{(1)}=h_i,\\
+s_i^{(r)}&amp;=\arg\min_{a\in\{1,\ldots,K_r\}}\lVert r_i^{(r)}-c_a^{(r)}\rVert_2^2,\\
+r_i^{(r+1)}&amp;=r_i^{(r)}-c_{s_i^{(r)}}^{(r)},\qquad
+\mathrm{SID}(i)=(s_i^{(1)},\ldots,s_i^{(m)}).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$i$</span> 是物品，<span class="math-inline">$d_i$</span> 是物品描述，<span class="math-inline">$g_{\mathrm{enc}}$</span> 是固定文本编码器，<span class="math-inline">$h_i$</span> 是其输出，<span class="math-inline">$m$</span> 是 SID 深度，<span class="math-inline">$r$</span> 是当前层，<span class="math-inline">$r_i^{(r)}$</span> 是该层收到的残差，<span class="math-inline">$K_r$</span> 是码本容量，<span class="math-inline">$a$</span> 是待枚举质心编号，<span class="math-inline">$c_a^{(r)}$</span> 是质心，<span class="math-inline">$\lVert\cdot\rVert_2$</span> 是欧氏范数，<span class="math-inline">$s_i^{(r)}$</span> 是离散化所选索引。每层拟合的是前面层未解释的表示，后层可以修饰一个已有前缀，不能替换该前缀之前的语义。算法不需要把原始描述文本拼到每次推荐请求，生成器阅读扩充词表中的物品代码。</p>
+<p>训练样本由历史 <span class="math-inline">$Q$</span> 和紧接的目标 <span class="math-inline">$Y$</span> 组成。历史长度为 <span class="math-inline">$n$</span> 时，历史和目标连在一起再展平，位置是有序的。原文式（4）至（6）给出统一输入与因果对照。</p>
+<div class="math-display">$$
+\begin{aligned}
+Q&amp;=[s_1,\ldots,s_n],\qquad Y=s_{n+1},\\
+x&amp;=\operatorname{flat}(Q\oplus Y),\qquad L=m(n+1),\\
+\mathcal L_{\mathrm{AR}}(\theta)&amp;=-\mathbb E_{(Q,Y)\sim\mathcal D}\sum_{k=1}^{L}\log\pi_\theta(x_k\mid x_{&lt;k}).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$s_j$</span> 是位置 <span class="math-inline">$j$</span> 的物品 SID，<span class="math-inline">$Q$</span> 是已观测历史，<span class="math-inline">$Y$</span> 是一个目标 SID，<span class="math-inline">$\oplus$</span> 是拼接，<span class="math-inline">$\operatorname{flat}$</span> 展平所有 SID，<span class="math-inline">$x$</span> 为干净序列，<span class="math-inline">$x_k$</span> 是其中第 <span class="math-inline">$k$</span> 个 token，<span class="math-inline">$x_{&lt;k}$</span> 指此前位置的 token，<span class="math-inline">$L$</span> 是展平长度，<span class="math-inline">$\mathcal D$</span> 为训练样本经验分布，<span class="math-inline">$\mathbb E$</span> 对该分布取期望，<span class="math-inline">$\theta$</span> 是参数，<span class="math-inline">$\pi_\theta$</span> 是模型预测分布。AR 在展平后统一用前缀预测下一个 token，条件既包括已有历史物品，也包括当前物品已经生成的部分。HPD 改用全注意力读取腐蚀序列，并在为模型构造输入时控制同一物品的后缀可见性。这个切口保留既有物品的时间位置，也能在不同 SID 间保留有效的训练上下文。</p>
+<h3 id="section-6">2.2 前缀保形的遮盖与重建</h3>
+<p>原文式（7）给出标准独立腐蚀，先抽一个供整条序列使用的率 <span class="math-inline">$t$</span>，然后每个 token 各自以此概率被替为吸收态 <span class="math-inline">$M$</span>。HPD 保留随机抽样，把每件物品的原始掩码位向量变换为累计最大值。原文式（9）至（11）如下。</p>
+<div class="math-display">$$
+\begin{aligned}
+t&amp;\sim\mathcal U[0,1],\qquad \widetilde b_{j,r}\sim\operatorname{Bernoulli}(t),\\
+b_{j,r}&amp;=\max_{1\le q\le r}\widetilde b_{j,q},\\
+z^{(r)}_{t,j}&amp;=\begin{cases}
+M &amp; b_{j,r}=1,\\
+s_j^{(r)} &amp; b_{j,r}=0,
+\end{cases}
+\qquad b_{j,1}\le\cdots\le b_{j,m}.
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$t$</span> 从均匀分布 <span class="math-inline">$\mathcal U[0,1]$</span> 采样，<span class="math-inline">$\widetilde b$</span> 是给定 <span class="math-inline">$t$</span> 后在各位置独立采的原始指示变量，<span class="math-inline">$j$</span> 是物品位置，<span class="math-inline">$r$</span> 是 SID 层，<span class="math-inline">$q$</span> 是读到当前层为止的枚举索引，<span class="math-inline">$b$</span> 是过滤后的指示量，<span class="math-inline">$z^{(r)}_{t,j}$</span> 是腐蚀后的 token，<span class="math-inline">$M$</span> 是掩码，<span class="math-inline">$s_j^{(r)}$</span> 是干净 token。一旦遇到原始指示为一的位置，下面的 <span class="math-inline">$b$</span> 都为一。<strong style="color:#2563eb">三层 SID 的合法掩码只剩四种：全部可见、只遮第三层、遮后两层与全部遮盖。</strong>用同一个腐蚀输入去恢复若干位置，后层的真值仍用于交叉熵，模型能读到的输入只有掩过的状态。重新进入下一件物品时累计最大值清零，前一件物品被整件遮盖也不会强制后一件遮盖。</p>
+<p>给定 <span class="math-inline">$t$</span>，第 <span class="math-inline">$r$</span> 层保留的机会是前 <span class="math-inline">$r$</span> 个原始硬币全为零，即 <span class="math-inline">$(1-t)^r$</span>。所以第 <span class="math-inline">$r$</span> 层实际遮盖机会等于 <span class="math-inline">$1-(1-t)^r$</span>。这由式（9）直接推出，不是作者单列的训练策略。可见第一层的边际与标准 MDLM 一致，后两层的遮盖机会扩大。如果真实线上大多数错误产生在第一层，改变后层监督比例可能远不如提升第一层候选覆盖。若关注尾层可以在训练记录里分别累计每层有效监督数和梯度规模，识别分数变化是否来自更合适的上下文，或者更密集的尾层训练。</p>
+<p>原文式（8）和（12）使用相同的损失形式，差异集中在输入腐蚀的分布。原文式（7）的独立分布是每个 token 的保留或遮盖概率乘积，下面把两类概率统一放进期望里。</p>
+<div class="math-display">$$
+\begin{aligned}
+q_t(z_t\mid x)&amp;=\prod_{k=1}^{L}q_t(z_t^k\mid x_k),\\
+\mathcal L(\theta;q^{*})&amp;=-\mathbb E_{\substack{(Q,Y)\sim\mathcal D,\ t\sim\mathcal U[0,1]\\ z_t\sim q_t^{*}(\cdot\mid x)}}\left[\frac{1}{t}\sum_{k=1}^{L}\mathbf 1[z_t^k=M]\log\pi_\theta(x_k\mid z_t)\right],\\
+q^{*}&amp;\in\{q,q^{\mathrm{PI}}\}.
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$z_t$</span> 是给定遮盖率的完整腐蚀输入，<span class="math-inline">$z_t^k$</span> 是第 <span class="math-inline">$k$</span> 个位置，<span class="math-inline">$q_t$</span> 把干净位置以概率 <span class="math-inline">$t$</span> 变为 <span class="math-inline">$M$</span>，以概率 <span class="math-inline">$1-t$</span> 维持原 token，<span class="math-inline">$q_t^{\mathrm{PI}}$</span> 是逐 SID 过滤诱导的分布，<span class="math-inline">$q^*$</span> 指本次使用的那种腐蚀规则，<span class="math-inline">$\mathbf 1$</span> 在被遮处取一，<span class="math-inline">$\pi_\theta(x_k\mid z_t)$</span> 是根据完整腐蚀上下文对真值给出的重建概率，<span class="math-inline">$1/t$</span> 是沿用的腐蚀率权重。所有可见位置只提供上下文，不参与本式的重建求和。HPD 延续 MDLM 的重建形式和权重，没有在文中为新相关掩码单独给出概率似然推导。比较两种目标时，保留这一实现细节能帮助解释相同的原始遮盖率为何可能导向不同的梯度分布。</p>
+<h3 id="section-7">2.3 扩词表后的两阶段训练</h3>
+<p>新 SID token 在语言预训练阶段没有给定含义。论文在输入嵌入上用匹配原有嵌入均值和协方差的多变量正态分布初始化新行。输出映射若未和输入权重绑定，则按原有输出行逐元素统计量抽相应新行。扩词表后的模型马上运行推理只能作为初始化参照，因为它还没有学会把词表代码与目录语义关联起来。正文的两阶段策略先只允许新嵌入行和必要的输出行更新，再解冻剩余骨干。共享输入输出权重时，一个权重位置承担这两侧职责，保持参数绑定关系。</p>
+<p>此后同一损失和同一结构化腐蚀贯穿两个阶段。第一阶段给新增的大量词向量建立有用的输入表示和输出打分，第二阶段让注意力和其他层也适配历史及残差代码之间的关系。两个阶段都可以对多个遮盖位置进行梯度更新，全参数阶段不会改变目录树逻辑。工程复现时，冻住骨干需要验证权重衰减、优化器更新和输入输出绑权的实现是否确实让旧行不变。对于使用 FSDP 分片和共享嵌入的模型，梯度遮罩由哪一层拦截、优化器状态是否对旧行应用零梯度衰减，都会影响冻结语义。论文的算法描述明确给了阶段角色，训练状态和逐行冻结仍有实现细节待验证。</p>
+<p>Algorithm 1 先用目录内容构造码本和允许前缀，再把交互样本替换成 SID，供两个训练阶段共享。停止训练后部署只带最终模型、物品码本映射以及可查询的合法前缀集合。每次请求仅用现有历史重走推理分支，无须在服务时使用优化器或重新对目录描述做梯度训练。主实验对 AR、HPD、独立 MDLM 和选定的 DiffGRM-OCN 都沿用两阶段设置，避免简单比较扩词表后的裸骨干和训练好的新目标。专门的消融才把只更新新 token 的检查点作为终点。</p>
+<h3 id="section-8">2.4 目录前缀约束与束搜索</h3>
+<p>下一物品不是三个互相独立的分类结果。初始输入保留完整历史，未知目标的三个位置全为掩码。每个束保存已经解出的前缀与此前累计得分，在下一层查询该前缀可接哪些代码。目录前缀集合和假设的选择要分清来源：前者由上架目录预计算，后者由模型沿上一轮的束预测，不从真实标签取值。原文式（13）至（16）可合写如下。</p>
+<div class="math-display">$$
+\begin{aligned}
+Y^{(0)}&amp;=(M,\ldots,M),\qquad z_b^{(r-1)}=\operatorname{flat}\bigl(Q\oplus(\widehat s_b^{&lt;r}, M^{m-r+1})\bigr),\\
+P_{r-1}&amp;=\{s^{&lt;r}:s\in S\},\qquad A_r(p)=\{s^{(r)}:s\in S,\ s^{&lt;r}=p\},\\
+\widehat s_{b,a}^{&lt;r+1}&amp;=\widehat s_b^{&lt;r}\oplus a,\qquad a\in A_r(\widehat s_b^{&lt;r}).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$Y^{(0)}$</span> 是全遮目标，<span class="math-inline">$b$</span> 是一条束，<span class="math-inline">$\widehat s_b^{&lt;r}$</span> 是束的前 <span class="math-inline">$r-1$</span> 层预测，<span class="math-inline">$M^{m-r+1}$</span> 表示剩余等长掩码尾部，<span class="math-inline">$z_b^{(r-1)}$</span> 为实际输入，<span class="math-inline">$S$</span> 是目录中已知完整 SID，<span class="math-inline">$P_{r-1}$</span> 是目录中长度为 <span class="math-inline">$r-1$</span> 的全部前缀，<span class="math-inline">$p$</span> 是其中一个元素，<span class="math-inline">$A_r(p)$</span> 是可紧随它的第 <span class="math-inline">$r$</span> 层 token 集，<span class="math-inline">$a$</span> 是本次扩展。第一轮从空元组开始，每轮扩展保留至少有一个目录叶子的前缀。展平输入始终维持训练所用的掩码形状。束走过同一层的两个候选时，各自前缀不同，扩散网络要根据各自状态生成对应的分布。</p>
+<p>路径的累计分数由当前 token 的对数概率加到父路径上，对应式（17）。</p>
+<div class="math-display">$$
+\begin{aligned}
+k_r&amp;=mn+r,\qquad c_{b,a}^{(r)}=c_b^{(r-1)}+\log\pi_\theta(a\mid z_b^{(r-1)},k_r),\\
+T_b&amp;=\operatorname{Top}_{B}\{(a,c_{b,a}^{(r)}):a\in A_r(\widehat s_b^{&lt;r})\},\\
+\mathcal B_r&amp;=\operatorname{Top}_{W}\Bigl(\bigcup_b T_b\Bigr).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$k_r$</span> 是当前要填的展平位置，<span class="math-inline">$c_b^{(r-1)}$</span> 是旧束的累计分数，<span class="math-inline">$c_{b,a}^{(r)}$</span> 是叠加此次预测后的分数，<span class="math-inline">$\pi_\theta(a\mid z,k)$</span> 是模型在序列 <span class="math-inline">$z$</span> 的第 <span class="math-inline">$k$</span> 个位置对 <span class="math-inline">$a$</span> 的概率，<span class="math-inline">$B$</span> 是每个父束最多扩展的个数，<span class="math-inline">$W$</span> 是跨父束统一保留的宽度，<span class="math-inline">$T_b$</span> 是单个父束的候选集合，<span class="math-inline">$\mathcal B_r$</span> 为下一阶段活跃束。每一轮只写入一个位置，完整路径在第三轮结束。全文按照逐层合法候选评分的方式描述解码。重归一化合法集合、同 SID 冲突消解、是否以全词表分母保留分数可比性等实现条件需要在复现中记录。</p>
+<p>全注意力用完整历史和当前目标状态重新形成上下文。组合规模主要由每层活跃束数、分支与完整上下文长度决定。每条目标只有三层并不等价于固定三次单序列前向，也不能据此推断比因果解码的 KV 复用更快。目录约束确保输出落在已知分支。<strong style="color:#c2410c">如果真实前缀早早离开束，后续细粒度得分再高也无法将它找回。</strong>可以把合法路径是否进入束、最终路径分数和真实物品排名分开记录，以判断瓶颈落在哪一个层级。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 数据规模、候选空间与判分</h3>
+<p>作者从 Amazon Reviews 2023 取工业与科学、办公用品、母婴用品三域，交互月份限定于 2016 年 10 月至 2018 年 11 月。保留满足五核条件的用户和物品，每条处理后样本对应一个历史和一个随后的物品。论文描述训练、验证、测试约按八比一比一拆分。</p>
+<figure><img alt="Table 1：三域拆分与目录规模" loading="lazy" src="../assets/images/hpd-hierarchy-preserving-diffusion-recommendation/1.jpg"/></figure>
+<p>Table 1 中横向四个数分别对应训练样本、验证样本、测试样本及目录物品。Industrial 的训练、验证、测试分别为 45,123、5,640、5,641，目录只有 4,980 项。Office 的三个拆分是 402,257、50,282、50,283，且有 25,862 个目录条目。Baby 的前三个数字是 396,677、49,585、49,585，目录为 16,947。Office 与 Baby 的样本量接近，目录宽度不同，因此两域的命中率难度不能通过比较训练条数直接解释。工业品的目录和训练集都小得多，较高的绝对 HR 可能由候选规模、热度分布和交互类型等多因素共同造成。表中单位是下一物品样本，用户出现频率、历史长度和物品热度的分布没有随这张表给出，不能用训练集大小除目录大小代替单个用户的人均历史。三域均在相同来源和处理思路内测试，一致优势能缓解对单域偶然性的担忧，却不能代表另一推荐场景的结果。五核过滤会去掉训练记录本来就少的用户或物品，未知商品、短历史用户及频繁更新的类目也不在该表的可辨认切片。若落地关注冷启动，需要另取目录明显变化且新物品有可靠支撑的评估窗口，按相同历史与目录快照再计算召回和排序。干净的时间拆分还应固定目录何时可见和相邻历史窗是否重叠，避免把隐藏的目录预知混成个性化收益。如果只复用 Table 1 的训练和测试样本比例，仍无法防止训练与测试中出现相邻的用户历史。比较两种掩码时，最好把每条样本末次可见交互的时间、实际参与排序的目录快照和是否为冷启动物品也作为数据契约。否则同一条未知前缀在旧目录里可能根本不可到达，错因会被合并到模型漏召中。</p>
+<p>每个评估样本的相关项只有一个，缺席时令真实目标排名为无穷。论文在 <span class="math-inline">$K=3,5,10$</span> 下同时报告式（18）的 HR 与 NDCG。</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathrm{HR@}K&amp;=\frac{1}{|T|}\sum_{u\in T}\mathbf 1[\rho_u\le K],\\
+\mathrm{NDCG@}K&amp;=\frac{1}{|T|}\sum_{u\in T}\frac{\mathbf 1[\rho_u\le K]}{\log_2(\rho_u+1)}.
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$T$</span> 是测试样本集合，<span class="math-inline">$|T|$</span> 为其大小，<span class="math-inline">$u$</span> 是索引，<span class="math-inline">$\rho_u$</span> 是从一开始的真实目标排名，<span class="math-inline">$K$</span> 是截断，<span class="math-inline">$\mathbf 1$</span> 是命中指示，<span class="math-inline">$\log_2$</span> 在此按排名给折损。命中第一名时这一样本的折损项为一。排到第三、第五或第十后对 NDCG 的贡献依次变小。HR 负责覆盖，NDCG 同时对同样命中的不同排序给出区别。单目标场景不会出现同一份样本中多个相关项的组合收益。</p>
+<p>所有主实验在八张 H200 上用 FSDP、BF16 混合精度和 TF32 矩阵运算，AdamW、余弦学习率以及裁剪阈值一。只训练 SID 新行的前一千步用学习率 <span class="math-inline">$2\times10^{-4}$</span>、权重衰减 0.01、预热二十步，之后全参数一千步用 <span class="math-inline">$10^{-5}$</span>、权重衰减 0.1、预热一百步。Qwen 两阶段有效 batch 都为十六条打包序列，Dream 两阶段为三十二，LLaDA 前三十二后十六。Qwen 的打包长度上限为 32,768，Dream 为 8,192，LLaDA 从第一阶段 4,096 降到第二阶段 2,048。训练和洗牌采用种子 1024，最终检查点用于比较。相同步数和近似参数量还留下训练 token 数和有效上下文预算差别。</p>
+<p>评估时保留最近 2,560 提示 token，AR 用五十束、每设备评估 batch 为八、新生成上限三十二。HPD 的层级子分支与束宽均为五十，两族模型最多都给出五十个目录内候选，共用精确排名指标。这使固定列表预算的最终准确率可比。无论原始训练词表多大，目录快照和前缀映射都是解码的一部分。论文未报告在同等延迟或同等计算约束下每种方法可以使用的束宽，因此这里先按候选预算解读结果。</p>
+<h3 id="section-11">3.2 LLaDA 与 Qwen3 的八十亿级对照</h3>
+<p>主表含扩充词表后尚未做推荐更新的骨干、按因果目标训练的 Qwen3、独立 MDLM 和使用前缀保形的 LLaDA。括号数字是对相应未训练骨干的绝对改变，比较方法时应读主行。</p>
+<figure><img alt="Table 2：Qwen3 与 LLaDA 的最终结果" loading="lazy" src="../assets/images/hpd-hierarchy-preserving-diffusion-recommendation/2.jpg"/></figure>
+<p>Table 2 的前三项量度榜单覆盖，后三项量度带排名折损的命中。Industrial 上，Qwen3 的 AR 行在 HR@10 与 NDCG@10 分别为 0.0261、0.0128，LLaDA 上独立 MDLM 为 0.0289、0.0168，HPD 为 0.0374、0.0277。与同骨干 MDLM 相比，两个最终值绝对增加 0.0085 与 0.0109。HR@3 也从 0.0161 到 0.0266，说明这一组变化并非只在加深列表后出现，且排序折损的同向进步支持目标位次改善。Office 上，HPD 的 HR@10 为 0.0134，比同骨干 0.0124 高 0.0010，比 AR 的 0.0065 高 0.0069。Baby 的同骨干提升更弱，在 NDCG@3 同为 0.0074，HR@10 为 0.0207 对 0.0202。表内“十八项最好或并列”的含义因此是三个域各六列，工业品和办公品全胜，母婴五胜一平。它没有要求同一域的提升幅度相似，也没有置信区间。工业品 HPD 行 HR@10 下方括号中的 0.0353 是从 LLaDA 初始化行 0.0021 起的差，不该写成比 Qwen3 训练好后的提升。初始化近零更多说明刚加入的新行尚不会使用目录代码。阅读表中强调样式时应以主数值比较为准。Baby 的 NDCG@3 在并列第一下，Qwen3 AR 的 0.0014 还有下划线，此标记和相邻列的作者排版约定不能当显著性信号。对生产召回而言，首先需要复核工业品的大差异在不同种子和目录快照下是否稳定，其次再检查换模型后下游重排是否能吃到更丰富的候选。只拿相对百分比会掩盖 Office 和 Baby 的绝对差通常很小，也无法追踪发生变化的是新增命中还是命中前移。按测试样本分母 5,641 粗算，Industrial 的 0.0085 HR@10 差值对应约四十八条样本的净命中增加。这个净差不能告诉读者共有多少次换入、换出，两个模型各自命中集合也未公开。如果实际发生一百多个双向换位，部署以后下游候选结构会与只追加四十八条命中的情况不同。Baby 的同骨干差值只有 0.0005，应先检查波动，再解释更换目标对目录覆盖产生多大影响。</p>
+<p>LLaDA 两种扩散目标共享骨干与阶段训练，比较更接近干预遮盖规则。具体原因仍有几条可测假设：同一 SID 的训练输入减少了不合法可见性，尾层收到更高遮盖频率，以及分数分布与按层解码有更好的匹配。前缀存活率和按层预测误差均未在表中给出，无法定位究竟是哪一层产生主要增益。Qwen3 与 LLaDA 的结果还叠加了家族预训练、有效 batch、计算路径和注意力差别。把这两种比较写在同一段时，应保留明确的基线和名义规模，避免把统一的百分比当作机制证据。</p>
+<h3 id="section-12">3.3 Dream 与 Qwen2.5 的七十亿级对照</h3>
+<p>Dream 补入 DiffGRM 的 OCN 目标作为第三个扩散训练对照。作者采用最大 softmax 概率找低置信位置，自动确定引导步数，标签平滑为 0.1。每次引导后无需刷新置信度的实现与本文设定一起记录，OCN 的码本大小参数设为 1,025 来匹配实际 token 范围。这个基线移植的是目标，原工作的并行 SID 设计及原系统吞吐不属于这里的比较。</p>
+<figure><img alt="Table 3：Qwen2.5 与 Dream 的最终结果" loading="lazy" src="../assets/images/hpd-hierarchy-preserving-diffusion-recommendation/3.jpg"/></figure>
+<p>Table 3 保持同样的三域六列，可以直接读出跨域反转。Industrial 中 Dream 的 HPD 相对同骨干 MDLM 在 HR@5、HR@10、NDCG@5、NDCG@10 领先，后两项前十窗口的主值分别是 0.0906 与 0.0558，对照为 0.0846 与 0.0536。前三位置两个量度各自落后。HR@3 的 0.0505 小于 0.0516，NDCG@3 的 0.0417 小于 0.0421。因而这里的增益是较宽截断下命中和折损值改善，最前端有可见弱点。Office 的独立 MDLM 在六列都第一，举例 HR@10 为 0.0573，HPD 为 0.0546，NDCG@10 为 0.0393 对 0.0354。Baby 也六列一致，HR@10 为 0.0374 对 0.0331。这些反例不能由 LLaDA 的“十八项最好或并列”覆盖。反过来，三域内 HPD 确实在每列都超过了 Qwen2.5 的 AR 与改写的 DiffGRM-OCN。Industrial 的 DiffGRM 与 AR 仍分别有 0.0605 和 0.0285 的 HR@10，评价 OCN 方法时应与同骨干的实验值配对，并注明这只是适配到同一骨干与本文训练框架后的目标。括号里的 0.0894 是 HPD 的 HR@10 对 Dream 初始化 0.0012 的增长，不能将其当做对强基线的增量。表内最重要的应用判断是：若服务目标只把极少数推荐位开放给本通道，Industrial 的前十增益不足以支持前几位质量会同步提升。按同一目录树在三个层级测目标前缀存活，同时跟踪真实物品命中后位置，才知道该调整训练分布还是搜索评分。若只看 Industrial 的 HPD 分数，会忽略训练目标与域的交互。在 Dream 背景下，Baby 的相对回退并非因前十阈值选得过大，因为前五和前三也同方向。另一方面，表格没有显示两种模型分别有哪些命中，以及误差集中于哪些浏览行为或哪些叶子。可以补看同一批样本的每层正确父码排名，分三段统计第一层就出束、第二层后才出束和完整路径存活却没进前十。这样的分解可以区分历史条件拟合不足、较强掩码降低部分可用线索，以及评分或搜索提前剪枝，防止把所有回退归于数据域不同。</p>
+<p>Dream 在 Industrial 使用的训练序列打包和 LLaDA 的条件不同，前者最终分数普遍较高也不能解释是哪个差异主导。更谨慎的复现实验可以从 Dream 的强独立 MDLM 先入手，保持待预测历史、目录、解码方法和同样的每层训练 token 数，仅切换是否累计掩码，然后在 Office、Baby 保留完整反转对照。额外的均匀率和分层匹配对照能说明独立遮盖开放的可见性是否确实为这两个域提供任务相关帮助。在没有按用户历史长度、码本利用率或者具体失败例子的细分表时，关于哪个域更依赖细残差的解释仍是待测假设。</p>
+<h3 id="section-13">3.4 只训练词表与后续全参数训练</h3>
+<p>作者在 Dream 的工业品和 LLaDA 的母婴两处比较 HPD 训练管线。两个对照各自都使用相同指标、同域和同骨干。只训 ID 词表的方案结束于第一阶段，完整管线随后继续全模型训练。</p>
+<figure><img alt="Table 4：Dream 工业域的训练消融" loading="lazy" src="../assets/images/hpd-hierarchy-preserving-diffusion-recommendation/4.jpg"/></figure>
+<p>Table 4 的两行同属 Dream 工业域，左列区分可训练部分。第一行停在训练新增 SID 输入与输出的位置。第二行加入全参数阶段，是主表同一配置，不是另一独立重复。从左到右，HR 由 0.0466、0.0560、0.0762 到 0.0505、0.0644、0.0906，NDCG 由 0.0401、0.0440、0.0505 到 0.0417、0.0474、0.0558。差距随观察列表增大，HR@3 只增加 0.0039，HR@10 增加 0.0144，说明这一方案覆盖改善更明显，但最前三位的增益仍局限在较窄范围内。另一件容易错读的事是“所有指标都赢”。它只针对本表第一行。上一张主表中，完整 HPD 的前三数值仍低于同骨干 MDLM，因此完成全参数阶段是让这套 HPD 达到更高绝对表现的一种配置，不能由此推出这一步修复了和 MDLM 的所有差距。论文的两行同时改变了可更新参数集合、总步数、学习率和权重衰减。全参少量更新能否等价替代更长的词表适配，原实验没有测。对希望保持基础语言能力的系统，在同样训练时长下加入等预算词表续训、冻结加适配器以及直接全参三组，才看得到哪些增益来自主干变化。若目标是减少在线内存，更新范围对线上的模型参数体量本身也没有直接贡献，训练和服务需要分别测算。同一张表还能看到最前几位的 NDCG 上升幅度小于前十。一个合理的复现切片是先找第一阶段已能预测出粗类、但连续展开仍找不回目标的样本，在等量续训时分别跟踪含目标前缀的束、各层的相邻候选排序和目标回映。若差异集中在前层扩展，可能是全模型适配了历史而改变了粗类分布。若各层存活接近且只改了榜单位置，也可能是校准发生变化。现有两个聚合行无法分解这些可能性。结论应对应全参数阶段加入后的终态差值和此域历史全量口径。</p>
+<figure><img alt="Table 5：LLaDA 母婴域的训练消融" loading="lazy" src="../assets/images/hpd-hierarchy-preserving-diffusion-recommendation/5.jpg"/></figure>
+<p>Table 5 使用 LLaDA 与母婴用品，指标顺序与工业场景一致，HR@10 从 0.0072 到 0.0207，NDCG@10 从 0.0037 到 0.0114。最头部的 HR@3 从 0.0031 到 0.0095，NDCG@3 从 0.0023 到 0.0074。低起点使相对增幅显得很大，应与主表中独立 MDLM 的 0.0202 和 0.0112 放在同一坐标看。全参后的 HPD 附近已有相近的强扩散对照。只更新词表在本域明显落后一截。这里 LLaDA 增量阶段的训练打包上限由 4,096 降到 2,048，有效打包 batch 由三十二到十六，阶段特定预算的偏差比 Dream 更明显。表的证据更适合指导训练管线选择，不能把相对增幅解释为某一模块的纯作用，也无法判定第一阶段学够了多少 SID 语义。要复用这一管线，可以在固定目录快照下保存两个阶段的输出词概率、各层真实 token 排名、有效监督位置和训练吞吐。若第一阶段只改善码本头部词的分数，第二阶段才提升尾层和长历史切片，产品上需要以这些切片验收，而不止看一组全量指标。两张消融表覆盖了不同域和不同骨干各一次，尚无法说每个域都需要同样的冷启动步数或解冻范围。这组母婴结果还能提示同一 dLLM 的取样和训练顺序都可能影响扩词表质量。解决思路可以是把第一阶段结束时的新旧词嵌入尺度和各层输出置信度作为可重放检查，再核对第二阶段是不是仅把初始化早期学到的粗略词表映射进一步稳定。主表的两个扩散目标最终分数接近，对照可额外训练一条 MDLM 的只更新词表曲线，检查全参收益是否同样出现在较弱的初始状态。两张消融表都没有提供中间检查点或独立预算线，无法判断扩散方式与解冻策略有无可重复的交互效应。</p>
+<h3 id="section-14">3.5 效率、波动与失误证据的范围</h3>
+<p>论文给出显卡型号、训练步数、精度、每阶段打包参数和解码束配置，没有给出总 GPU 小时、单请求延迟、并发吞吐、显存峰值或线上实验。AR 的层间因果状态复用和扩散对每条束重建上下文的实现成本可能不同，评估的平等因素是候选列表预算。正确路径被早裁掉、语义 ID 冲突、目录强约束导致少生成等机制的失败个例也未量化。已知反例来自 Dream 对比独立 MDLM 的跨域结果。至少需要记录前缀存活率、主指标方差、层级分支数以及尾部候选覆盖，同时对齐推理时延预算，才能知道哪些改进会保留到级联下游。</p>
+<h2 id="section-15">4. 总结</h2>
+<h3 id="section-16">4.1 直接可复用的设计</h3>
+<p>这篇工作提供一个明确的 tokenizer 与训练目标接口：如果码本构造有确定的先后依赖，数据破坏过程可以把这种依赖当成可见状态的约束。在同一物品内只遮后缀，在整个历史中仍保留双向恢复，这让干预可以放在掩码采样器和目录解码器两个边界实现。训练历史侧允许较后的已知物品帮助重建较早物品，服务侧只对历史之后的未知目标逐层补全。最值得复用的实验结论是按骨干分开记录。LLaDA 六列三域都领先或并列，Dream 对相同扩散基线在办公品与母婴品则一致回退。两种结果一起看，才有理由把掩码方式加入基准配置比较，并持续保留独立 MDLM。</p>
+<p>在生成式召回中，目录数据契约和模型损失可以有清晰的切面。码本和目录前缀树会随物品变化，需要为两者设计可共同切换的版本，将请求所用目录映射与生成词表绑定。候选中只保留合法路径有助于降低下游校验成本，但同一叶子若映射多个物品，仍需定义确定的业务回映规则、冲突判断和去重策略。若候选被换席，下游精排也许已经通过其他通道看见同一物品，所以离线 HR 差异外不能直接映射有实际增量的展示、订单或留存。对于结构化语言模型任务，类似手段适用于字段有真实父子依赖、推理只能访问已生成合法前缀的情况，尤其可以防止模型用孩子字段的答案倒推出父字段而学到服务时不可用的捷径。应先检查训练 corruption 与实际请求可见字段边界是否相似，避免仅把层级 tokenization 套到本来并行的字段关系上。</p>
+<h3 id="section-17">4.2 局限与跟进</h3>
+<p>第一，当前结果采用一个随机种子及最终检查点。表内括号是初始化差值，粗体和下划线不代表统计显著性。办公品与母婴在 LLaDA 上有若干千分位以下差距，需同一数据切分、同一初始化方案与多种子区间确认。第二，跨 AR 和扩散的骨干、训练和打包预算不相同。当前证据可以判断整套流程的最终离线表现，注意力或目标的单项贡献需要更接近消融的设计。第三，三个域取较早的历史切片且经过五核过滤，长尾活跃度、新物品和实际曝光选择都没有专门定量。真实目录动态变更时，码本稳定性和候选覆盖可能主导表现。第四，论文缺少在线延迟和吞吐对照，也未公开已核验的本文独立实现。全前向对五十束在长上下文中的代价不能由仅三轮代替。第五，新增全参阶段延长训练并改变优化条件，因此两张训练消融只为完整训练管线提供正证据，无法分辨续训和解冻的贡献。</p>
+<p>复现可以先锁目录、物品映射、初始化与同一条历史数据流，在同一 dLLM 下比较独立遮盖、保形遮盖、层级边际匹配的独立遮盖和整物品遮盖。分别统计每层遮盖率、监督数及同一测试目标生成路径，识别结构与监督重分配。第二组固定两千步与有效 token 数，对比只训 SID 两千步、先冻结后全参，以及从第一步开始全参，使用同样的验证选择规则，分开判断冻结预热、额外步数和最终更新范围。第三组固定目录快照，在束宽十、二十、五十下画召回与 P95 延迟曲线，同时测 GPU 显存和实际展开数，拆出候选预算与时间预算下的结论。若需要投放到线上，可先做相同请求回放并在对齐下游曝光条件下度量重合、有效换席与候选贡献，保留 Dream 的两个回退域作为负对照。建议把热度、历史长度、目录更新比例和目标 SID 粗前缀桶带进这些评估，以确定收益真正出现在哪里。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

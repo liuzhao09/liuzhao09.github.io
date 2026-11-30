@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>DuoFormer：工业多任务推荐中的并行共享与任务专属建模 | liuzhao09</title>
+<meta content="在早期交互中并行建模共享表示与细粒度任务表示，用角色通信和梯度路由约束任务干扰。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / duoformer-parallel-task-modeling</p><h1 class="paper-title">DuoFormer：工业多任务推荐中的并行共享与任务专属建模</h1><p class="paper-dek">在早期交互中并行建模共享表示与细粒度任务表示，用角色通信和梯度路由约束任务干扰。</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">多任务精排</span><span class="tag">广告转化</span><span class="tag">2026-12-01</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>阿里巴巴</dd></div><div><dt>记录日期</dt><dd>2026-12-01</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l1" href="#section-2">2. 方法</a>
+<a class="toc-l2" href="#section-3">2.1 异构 token 与任务视图</a>
+<a class="toc-l2" href="#section-4">2.2 角色掩码、低秩适配与任务预测</a>
+<a class="toc-l2" href="#section-5">2.3 特征级梯度签名与 CDGR</a>
+<a class="toc-l1" href="#section-6">3. 实验结果</a>
+<a class="toc-l2" href="#section-7">3.1 离线协议与主结果</a>
+<a class="toc-l2" href="#section-8">3.2 骨干改造与模块消融</a>
+<a class="toc-l2" href="#section-9">3.3 规模、注意力诊断与线上测试</a>
+<a class="toc-l1" href="#section-10">4. 总结</a>
+<a class="toc-l2" href="#section-11">4.1 对排序骨干的判断</a>
+<a class="toc-l2" href="#section-12">4.2 证据边界与后续验证</a></nav><article class="article markdown-body"><h1>DuoFormer：工业多任务推荐中的并行共享与任务专属建模</h1>
+<p>阿里巴巴集团的 Xiangming Li、Shijie Zhu、Kai Zhang、Bencheng Yan、Chuan Yu 和 Jian Xu 提出 DuoFormer。论文研究淘宝搜索广告中多个转化目标怎样在同一排序骨干内从早期层逐步形成自己的表示，并通过保留共享特征计算控制扩容成本。预印本 v1 于 2026 年 11 月 26 日提交，列于 11 月 30 日的 arXiv 公告。本轮通过原论文和摘要页核对，尚未核验到该方法的独立实现。 <a href="https://arxiv.org/abs/2611.35395">arXiv:2611.35395</a></p>
+<p><strong style="color:#c2410c">已有规模化多任务模型普遍先完成共享特征编码，再做任务专属建模，扩容也主要集中在共享编码器。任务目标无法参与早期特征交互，任务状态粒度较粗，同一特征跨任务表示不变，这些条件限制了任务专属建模能力随骨干容量增长。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<p>淘宝搜索广告的训练样本是一对用户与物品，包含多种标签及特征。作者重点报告整体转化、直接转化、净转化和净直接转化。直接转化围绕所展示的商品，整体转化还计入同店其他商品的间接购买，带“净”的两个目标处理退款影响。于是，同一段浏览历史、店铺熟悉度、商品信息和请求上下文，可同时成为多个目标的有效证据，但证据强弱可能随目标变化。比如，历史交互集中在同一家店时，店铺属性可能对包含间接购买的目标更有辨别力，而同一时刻的搜索意图、候选商品属性可能更直接地关联候选本身的购买。这只是用论文的任务定义解释机制动机，原文没有单独统计这个具体例子。</p>
+<p>传统共享底座让所有头接受共同的输入表示，任务头再分别拟合目标。以门控专家为代表的架构给每个任务不同的专家组合，或者同时设置共享和独占专家，以减少不同任务对同一参数的争用。可扩展排序骨干进一步把用户、商品、请求及行为等来源映射成 token，让跨特征交互集中在一个高容量编码器中。若任务分叉出现在编码器之后，扩容首先增强的是公共特征抽取，靠下游头处理目标差别。拉深任务塔可以对已有公共表示做更复杂的读出，却没有机会改变共享编码途中形成的信息摘要。论文讨论的早期建模针对这一步，而非通用的加宽或加深。</p>
+<figure><img alt="Figure 1：串联范式与并行范式的计算结构对照" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/1.jpg"/></figure>
+<p>图 1 左侧自下而上的路径以同一组输入特征起步，多次共享交互都在粉色主干内部，公共表示形成后才分别送到任务 A、B 的黄色建模分支。第二层共享交互看不到任务身份，意味着两个任务即便后来各有复杂的头，在这一层也只能通过共享参数的联合训练间接产生影响。右侧下方已有任务 A 身份、公共特征和任务 B 身份三路输入。粉色公共特征持续往上更新，黄色任务状态也在每个层级中接收公共信息、逐层积累。图中左右两侧的黄色分支不等于两份完整的独立特征编码，因为公共主干始终保留单份，后续图 2 才具体说明任务如何读取它。结构图也没有给出任务之间具体的通信准入，跨任务联系要到 hub–facet 掩码中核实。</p>
+<p>这张对照图给出一个很具体的扩容观察点，即新增的一层是否让任务状态参与一次新的公共特征读出。串联范式加深公共部分，任务处理仍集中在末端。并行范式里，每个新增交互块同时推进公共特征和任务视图，下一层的任务查询可以带着上层提取出的线索重新选择输入。这样的多次查询与单次深塔读取不同，但不能从示意图判断一定保留了某个低频行为，也不能看出加深后额外持有的任务 token 会占多少显存。图 3 和图 5 分别补充了改造其他骨干的训练计算开销与本模型在不同参数预算下的排序结果，且两图的分母不同。</p>
+<p>论文的预备形式把这种差别写在任务依赖关系上。输入特征打包为共享表示，任务身份单独形成初始任务状态。串联设计中，共享编码返回后才由任务函数生成任务表示。并行设计让两路输入共同进入交互函数，然后分别送预测头。</p>
+<div class="math-display">$$
+\begin{aligned}
+R_s &amp;= F_{\mathrm{shared}}(E_s),\quad R_t=F_t(R_s),\quad \widehat y_t=P_t(R_t),\\
+R_{\mathrm{tasks}} &amp;= F_{\mathrm{parallel}}(E_s,E_{\mathrm{task}}),\quad
+\widehat y_t=P_t(R_t),\qquad t=1,\ldots,T .
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$E_s$</span> 是输入特征的 embedding 集合，<span class="math-inline">$E_{\mathrm{task}}$</span> 收集各任务初始身份表示，<span class="math-inline">$T$</span> 为任务数。<span class="math-inline">$R_s$</span> 是已编码的共享表示，<span class="math-inline">$R_t$</span> 是第 <span class="math-inline">$t$</span> 个任务的最终表示，<span class="math-inline">$R_{\mathrm{tasks}}$</span> 堆叠全部任务表示，<span class="math-inline">$P_t$</span> 是第 <span class="math-inline">$t$</span> 个任务的预测头。两行的预测头所处位置一样，区别在于其输入经过怎样的交互形成。式中把并行建模抽象成一个联合映射，具体的通信边、共享限制和低秩增量由后续模块决定。</p>
+<p>把任务引入时间提前仍有两个问题。第一是每个目标内部存在多种线索，例如候选商品与搜索意图的匹配、用户对店铺的熟悉度，以及退款前后标签的区别。若一个 task token 承担所有读出、状态积累和跨任务通信，模型可以在向量各维中自行分工，但结构没有约束这样的分工，也无法从单个注意力分布区分同一任务的不同视图。论文用一个 hub 和多个 facet 将任务内协调与细粒度读取拆开。这个设计真正需要的对照是同样 token 数量的平坦多 token 变体，仅比较一个 token 和多个 token 会同时改变容量，解释不了角色分工的贡献。</p>
+<p>第二是共享特征可被不同任务 query 以不同权重读取，但这种差别默认只来自 query。任务即使关注同一个商品或行为 token，读到的基础值向量仍相同。DuoFormer 让任务以轻量的修正改变特征匹配所用的键，也改变匹配后实际写入 facet 的值。相反，如果把任务 token 写回共享特征，或让任务 A 的细粒度 facet 直接与任务 B 的 facet 建边，公共特征很难保有明确的共享边界。作者因此同时规定哪些边可见，以及只有哪类边允许使用定制化键和值。共享骨干仍接受来自各任务损失的训练，其前向输入隔离与反向梯度共享是不同层面的设计。</p>
+<p>对工业排序而言，另一条自然的参照路线，是把整个 mixer 按任务复制，再从第一层分别展开特征交互。这条路也能实现早期任务分化，理论上还有更大的独立容量，但会把用户和物品的基础交互反复计算。论文专门用 RankMixer、TokenMixer 的改造估计这类代价，结果显示参数量的百分比变化远小于训练 FLOPs 的倍数变化。这里最值得追踪的量是任务分叉之后哪一份张量被重复生成，而非只数新增了几组权重。部署端还要看低秩算子能否做批处理并保持稳定的中间张量规模，论文的训练计算量和短线上试验不足以直接回答这些问题。</p>
+<p>任务分化也会在反向传播上产生代价。有两个标签定义相近并不意味着所有共享特征的局部梯度都同向，整体目标改善也不会保证某个特征在每个目标上都得到同样更新。已有梯度处理方法可在共享参数上调和方向冲突。作者希望进一步利用冲突本身，找到更适合交给低秩适配分支的更新。于是方法设计形成两个可独立检验的问题，一是早期结构和读出是否有效，二是保留相同前向结构时改变反向流向是否还能进一步提高效果。论文为第二个问题提供去 CDGR 消融，训练系统要为获取逐任务逐特征签名付出的代价仍需单独测量。</p>
+<h2 id="section-2">2. 方法</h2>
+<h3 id="section-3">2.1 异构 token 与任务视图</h3>
+<p>输入先按数据结构拆开。用户、候选商品和请求上下文的类别、数值字段按语义分组，每组拼接后用独立映射投到同一维度，加非序列类型嵌入并做层归一化。行为有两种读法。逐事件的 token 由事件自身的多个字段拼接投影，再加序列类型嵌入，以便非序列 token 能按请求细读过去的反馈。每条序列另形成一个汇总 token，供后续骨干以较紧凑的形式读入序列级信息。正文把均值池、注意力池和 Transformer 编码列为汇总算子的可选实现，因此这些算子属于设计空间，不能都算作实测部署组件。</p>
+<figure><img alt="Figure 2：DuoFormer 的双通道骨干和角色掩码" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/2.jpg"/></figure>
+<p>图 2 左下是三类输入，各自经过 tokenizer。序列词元先在浅蓝色的 Sequence-Aware Feature Enhancement 中充当键、值，非序列词元作为查询，随后增强结果与深蓝色汇总词元同时进入 DuoFormer Block。黄色词元包含任务 hub 和多个 facet，来自独立于样本特征的任务身份初始化。图左从底部到最上面保留其状态路径，最末端向各预测头输出 logit。这个画法能区分逐序列事件进入的是骨干之前的特征增强，骨干内部长期保留的序列表示主要是汇总 token，扩容并不等价于每层对完整历史事件做联合自注意力。</p>
+<p>图中虚线放大框展示一次注意力块的两条路径。左侧共享投影生成基底键值，右侧根据任务与特征共同生成门控后计算增量。共享项和增量只在 facet 读取共享特征的位置相加。右侧掩码中白色作屏蔽，蓝色是只用共享投影而可见的配对，橙色才是共享与适配同时启用的配对，读图时先沿行辨认查询的身份，再沿列辨认信息来源。掩码里的若干任务组是结构示意，无法反推该业务实际上只有图中的几个任务。底部还单列两种梯度路由的箭头。它们对应训练反向缩放，和前向残差、共享投影及低秩增量的箭头含义不同。去掉反向路由后，两种键值贡献仍可在前向相加，线上没有路由算子开销的含义仅限于此。</p>
+<p>序列汇总和交叉增强具有不同输出目的。交叉增强让各非序列语义组分别用自身表示查询完整事件列表，把所读到的行为内容通过残差写入原字段组。汇总路径给骨干提供低成本的整体行为视图。对后半段骨干而言，细节通过增强后的非序列 token 间接保留，序列摘要本身也参与常规特征交互。</p>
+<div class="math-display">$$
+\begin{aligned}
+s^{\mathrm{seq}}_m&amp;=\operatorname{summarize}_m(B_m,m_m),
+&amp; S_{\mathrm{seq}}&amp;=[s^{\mathrm{seq}}_1;\ldots;s^{\mathrm{seq}}_M],\\
+\widetilde{S}_{\mathrm{nonseq}}&amp;=S_{\mathrm{nonseq}}+
+\operatorname{CA}\bigl(\operatorname{LN}(S_{\mathrm{nonseq}}),K_{\mathrm{seq}},V_{\mathrm{seq}};m\bigr).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$B_m$</span> 含第 <span class="math-inline">$m$</span> 条序列的逐事件 token，<span class="math-inline">$m_m$</span> 与 <span class="math-inline">$m$</span> 分别遮蔽单条序列与拼接事件列表中的填充位置，<span class="math-inline">$M$</span> 是行为序列条数。<span class="math-inline">$s^{\mathrm{seq}}_m$</span> 是对应序列的聚合表示，<span class="math-inline">$S_{\mathrm{seq}}$</span> 堆叠这些汇总。<span class="math-inline">$S_{\mathrm{nonseq}}$</span> 是原非序列 token 集合，<span class="math-inline">$\operatorname{LN}$</span> 是归一化，<span class="math-inline">$\operatorname{CA}$</span> 是多头交叉注意力。<span class="math-inline">$K_{\mathrm{seq}},V_{\mathrm{seq}}$</span> 来自对拼接后的逐事件 token 做投影。残差保证原非序列信息能一路进入共享骨干，注意力给它加入由当前样本特征决定的行为内容。</p>
+<p>每个任务的一项初始身份表示作为 hub。每个 facet 由同一 hub 加上不同的可学习视图向量，再归一化。这样，即使两个任务使用同一组视图嵌入，各 facet 仍带着所属任务的初始身份。视图没有被硬绑定到商品、用户或行为某类字段，后续的不同关注模式由梯度、输入特征与掩码共同塑造。作者没有为各视图指定语义标签，解释图里的列亮度时应保留这一点。</p>
+<div class="math-display">$$
+h^{(0)}_t=e_t,\qquad
+f^{(0)}_{t,p}=\operatorname{LN}\!\left(h^{(0)}_t+e^{\mathrm{facet}}_p\right),\qquad p=1,\ldots,P .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$e_t$</span> 含任务标识、目标类型等属性，<span class="math-inline">$h^{(0)}_t$</span> 是初始 hub，<span class="math-inline">$e^{\mathrm{facet}}_p$</span> 是第 <span class="math-inline">$p$</span> 个可学习视图嵌入，<span class="math-inline">$f^{(0)}_{t,p}$</span> 是对应 facet，<span class="math-inline">$P$</span> 是每个任务的 facet 数。改变 <span class="math-inline">$P$</span> 会一起改变读出容量和注意力 token 数，后面的平坦多 token 对照因此具有单独价值。</p>
+<h3 id="section-4">2.2 角色掩码、低秩适配与任务预测</h3>
+<p>共享通道的可见矩阵按 <strong>共享特征、hub、facet</strong> 三组排列。共享查询只能访问共享特征，避免来自任一任务状态的样本依赖偏好反向写入共享前向表示。hub 访问其他 hub 和同任务 facet，默认不直接读取共享特征。facet 一方面访问全部共享 token，另一方面和同任务 hub、facet 双向协调。若业务任务存在明确先后关系，论文允许把 hub 之间的全连接换成因果掩码，只读本任务和更早的 hub。这个变体约束的是表征通信，论文本身没有用它估计标签之间的因果效应。</p>
+<div class="math-display">$$
+Z^{(\ell)}=[S^{(\ell)};H^{(\ell)};F^{(\ell)}],
+\qquad S^{(0)}=[\widetilde{S}_{\mathrm{nonseq}};S_{\mathrm{seq}}],
+\qquad
+\mathcal M=
+\begin{pmatrix}
+0&amp;-\infty&amp;-\infty\\
+-\infty&amp;0&amp;M_{\mathrm{intra}}\\
+0&amp;M_{\mathrm{intra}}&amp;M_{\mathrm{intra}}
+\end{pmatrix}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$Z^{(\ell)}$</span> 是第 <span class="math-inline">$\ell$</span> 层输入，<span class="math-inline">$S,H,F$</span> 分别为公共特征、各任务 hub 和各任务 facet。矩阵 <span class="math-inline">$\mathcal M$</span> 的行组是查询，列组是键和值，零表示放行，负无穷表示在归一化前屏蔽。<span class="math-inline">$M_{\mathrm{intra}}$</span> 是仅放行同任务 token 对的子掩码。当前层的所有查询读入上一层状态，因而某个 facet 的最新信息经 hub 再传往另一任务需要跨层积累，不能把同一层矩阵中的几条箭头当成已串行执行的即时链路。</p>
+<p><strong style="color:#2563eb">低秩任务通道只修正 facet 读取共享特征这条边的键值，公共投影和低秩投影基由所有任务共同复用。</strong> 每层的门控输入来自任务初始 hub 与该层共享特征。它把任务身份和样本中特定特征的状态共同用于生成向量门。使用固定的初始 hub 提供任务条件，当前层 facet 查询仍会随样本和深度改变，因而门控和查询分别承担任务—特征适配与视图选择。键侧影响该 token 被读到的比例，值侧影响读到之后写入表示的内容。两侧各有自己的投影和门控，避免用同一个门强行绑定两种变化。</p>
+<div class="math-display">$$
+\begin{aligned}
+\gamma^X_{t,i}&amp;=\tanh\!\left(\sigma\!\left(h^{(0)}_t W^X_H+s_iW^X_S\right)W^X_g\right),\\
+\Delta x_{t,i}&amp;=\frac{\alpha}{r}\bigl[(s_i A^X)\odot\gamma^X_{t,i}\bigr]B^X,\qquad
+x_{t,i}=x_{0,i}+\Delta x_{t,i},\qquad X\in\{K,V\}.
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$t$</span> 表示任务，<span class="math-inline">$i$</span> 表示共享特征，<span class="math-inline">$X$</span> 分别取键 <span class="math-inline">$K$</span> 与值 <span class="math-inline">$V$</span>，<span class="math-inline">$s_i$</span> 是该层特征 token。<span class="math-inline">$W_H^X,W_S^X$</span> 将任务和特征映射到门控隐空间，<span class="math-inline">$W_g^X$</span> 再投影到秩为 <span class="math-inline">$r$</span> 的空间。<span class="math-inline">$\sigma$</span> 为非线性函数，<span class="math-inline">$\tanh$</span> 将门值限制在有界范围，<span class="math-inline">$A^X,B^X$</span> 分别将特征投到低秩空间、投回头维度，<span class="math-inline">$\odot$</span> 表示逐元素乘法。<span class="math-inline">$\alpha/r$</span> 是增量缩放，<span class="math-inline">$x_{0,i}$</span> 是复用的公共投影。各任务共享低秩基和门控网络，任务间差别来自门的输入与具体激活。生产实现仍需分配任务乘特征的交互计算，低秩只降低这项计算的宽度。</p>
+<p>对某个 facet，公共键的分数和任务键增量的分数相加后，连同其自身任务内部可见的 hub、facet 分数做<strong>同一次 softmax</strong>。这里没有再生成一个归一化后的任务通道概率，与公共概率另行融合。键上的修正会通过公共分母影响其他候选词元，包括同任务协调使用的 token。值的增量在已分配的注意力权重下调整该共享特征对输出的贡献，两种效果在实验诊断时分别展示。</p>
+<div class="math-display">$$
+\ell^S_{t,p,i}=
+\frac{q_{t,p}k_{0,i}^{\top}+q_{t,p}\Delta k_{t,i}^{\top}}{\sqrt{d_h}},
+\qquad
+o^S_{t,p}=\sum_i\pi_{t,p,i}\bigl(v_{0,i}+\Delta v_{t,i}\bigr).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$q_{t,p}$</span> 是任务 <span class="math-inline">$t$</span> 的第 <span class="math-inline">$p$</span> 个 facet 查询，<span class="math-inline">$d_h$</span> 是注意力头宽。<span class="math-inline">$\ell^S_{t,p,i}$</span> 是它读共享特征 <span class="math-inline">$i$</span> 时的 logit，<span class="math-inline">$\pi_{t,p,i}$</span> 从该查询对所有掩码许可位置的统一 softmax 得到。<span class="math-inline">$k_{0,i},v_{0,i}$</span> 为公共键值，<span class="math-inline">$\Delta k_{t,i},\Delta v_{t,i}$</span> 为两侧增量，<span class="math-inline">$o^S_{t,p}$</span> 仅记共享特征部分的输出，完整注意力输出还包括许可的任务 token。每层把注意力输出经残差接回，再经归一化、逐 token 的 FFN 和第二个残差更新。最终层中，任务头收到自身 hub 和全部 facet 的拼接，能够在预测时直接使用细粒度信息，没有把所有信息强制压回一个 hub。整个目标仍是原任务损失的加权和，角色掩码和适配决定共享信息以及各任务从何处读入，损失权重另外决定各任务信号对训练的总体贡献。</p>
+<div class="math-display">$$
+\begin{aligned}
+\widetilde Z^{(\ell)}&amp;=Z^{(\ell)}+\widehat Z^{(\ell)},\qquad
+Z^{(\ell+1)}=\widetilde Z^{(\ell)}+\operatorname{FFN}\!\bigl(\operatorname{LN}(\widetilde Z^{(\ell)})\bigr),\\
+R_t&amp;=\operatorname{concat}\bigl(h^{(L)}_t,f^{(L)}_{t,1},\ldots,f^{(L)}_{t,P}\bigr),\qquad
+\widehat y_t=P_t(R_t),\qquad \mathcal L=\sum_{t=1}^T\lambda_t\mathcal L_t .
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\widehat Z^{(\ell)}$</span> 是双通道注意力输出，<span class="math-inline">$\widetilde Z^{(\ell)}$</span> 表示接入第一处残差后的状态，<span class="math-inline">$\operatorname{FFN}$</span> 为位置独立的前馈子层，<span class="math-inline">$L$</span> 是交互层数。<span class="math-inline">$R_t$</span> 是任务的最终表征，<span class="math-inline">$P_t$</span> 映射到预测分数 <span class="math-inline">$\widehat y_t$</span>，<span class="math-inline">$\lambda_t$</span> 是该任务损失 <span class="math-inline">$\mathcal L_t$</span> 的权重。层数与 token 宽度扩张同时作用于两类状态，这给图 5 的扩容观察提供了结构依据。</p>
+<h3 id="section-5">2.3 特征级梯度签名与 CDGR</h3>
+<p>论文用共享键和值的逐任务梯度描述该任务想怎样调整特征的匹配与内容。先拼接梯度，按其二范数归一化，以免某个任务仅因梯度尺度大就支配方向估计。对归一化的签名做时间平滑，当前训练步的路由系数来自上一步保存的 EMA，当前采集的新梯度只更新下一步使用的状态。作者计算其他任务的加权和作为参考方向，默认等权。方向冲突取负余弦的正部，所以正交和同向都不会触发衰减，强烈反向才产生较大的路由变化。</p>
+<div class="math-display">$$
+\begin{aligned}
+g_{t,i}&amp;=\operatorname{concat}\!\left(\frac{\partial\mathcal L_t}{\partial k_{0,i}},
+ \frac{\partial\mathcal L_t}{\partial v_{0,i}}\right),\\
+\overline g_{t,i}&amp;\leftarrow\beta\overline g_{t,i}+(1-\beta)\frac{g_{t,i}}{\|g_{t,i}\|_2+\epsilon},\\
+c_{-t,i}&amp;=\sum_{u\ne t}\omega_{u,i}\overline g_{u,i},\qquad
+d_{t,i}=\operatorname{ReLU}\bigl(-\cos(\overline g_{t,i},c_{-t,i})\bigr),\qquad
+a_{t,i}=\exp(-d_{t,i}/\tau).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$g_{t,i}$</span> 是任务 <span class="math-inline">$t$</span> 对第 <span class="math-inline">$i$</span> 个共享特征的键值方向签名，<span class="math-inline">$\overline g_{t,i}$</span> 为移动平均，<span class="math-inline">$\beta$</span> 控制平滑，<span class="math-inline">$\epsilon$</span> 用于签名归一化时的数值稳定。<span class="math-inline">$c_{-t,i}$</span> 是其他任务签名加权和，<span class="math-inline">$\omega_{u,i}$</span> 默认取一。<span class="math-inline">$d_{t,i}$</span> 衡量相反程度，<span class="math-inline">$a_{t,i}$</span> 是共享分支的保留比例，<span class="math-inline">$\tau$</span> 是灵敏度。若其他任务的参考和接近零，余弦的实现和近零数值处理会影响路由，正文没有单列这种情形的统计或消融。</p>
+<p>路由通过 stop-gradient 将相同的前向值接到不同缩放的反向路径上。对冲突较大的任务—特征对，公共投影收较小梯度，低秩适配的梯度额外放大。这里没有逐元素把共享分支切掉的梯度精确搬到适配的参数上，也没有总梯度范数守恒。两个分支的输入雅可比与对参数的依赖本就不同，放大系数体现作者对专属路径的训练偏置。系数由上一时刻得到并固定，反传不会通过当前任务损失再对这个系数求导。</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathcal R(x,a)&amp;=\operatorname{sg}(x)+a\bigl(x-\operatorname{sg}(x)\bigr),\\
+k_{t,i}&amp;=\mathcal R(k_{0,i},a_{t,i})+
+\mathcal R\bigl(\Delta k_{t,i},1+\rho(1-a_{t,i})\bigr),\\
+v_{t,i}&amp;=\mathcal R(v_{0,i},a_{t,i})+
+\mathcal R\bigl(\Delta v_{t,i},1+\rho(1-a_{t,i})\bigr).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\operatorname{sg}$</span> 阻断梯度，<span class="math-inline">$\mathcal R$</span> 的前向等于 <span class="math-inline">$x$</span>，固定 <span class="math-inline">$a$</span> 时对 <span class="math-inline">$x$</span> 的梯度倍率是 <span class="math-inline">$a$</span>。<span class="math-inline">$\rho$</span> 控制适配分支的放大量。当 <span class="math-inline">$a_{t,i}=1$</span>，两条路径都保有原梯度。当反向不一致时共享倍率低于一而适配倍率高于一。推理端可把 <span class="math-inline">$\mathcal R$</span> 去掉，但仍需计算任务特征门控和低秩键值增量。训练时的逐任务梯度签名、移动平均的持久化与多卡汇总方式，是复原实际总成本时应向作者核对的细节。</p>
+<h2 id="section-6">3. 实验结果</h2>
+<h3 id="section-7">3.1 离线协议与主结果</h3>
+<p>数据来自淘宝搜索广告，约一个月采集约 170 亿条多标签用户—商品样本。所有模型从头训练，32 张 NVIDIA H20，每卡批量 4096，按论文给出的卡数与每卡批量相乘为 131072。稀疏和稠密参数均使用 AdamW，恒定学习率为 <span class="math-inline">$10^{-4}$</span>，权重衰减为 <span class="math-inline">$10^{-6}$</span>。默认 DuoFormer 有三层交互，token 宽 256，单任务三个 facet，适配秩和缩放均为 8，路由温度 0.25、放大系数 1。公开正文没有完整披露每目标的切分、标签基率、loss 权重及不同随机种子的波动，离线 AUC 可用来判断这批模型的报告次序，无法据此计算跨系统的置信区间。</p>
+<figure><img alt="Table 1：各转化任务 AUC 和模型成本" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/3.jpg"/></figure>
+<p>表 1 的四列单项 AUC 分别对应 CVR、Dir-CVR、NCVR 和 NDir-CVR。DuoFormer 一行是 0.8839、0.8918、0.8858、0.8936，四列均为本表最高。各列最强基线分别是 SMES 0.8831、OneRank 0.8909、SMES 0.8849、SMES 0.8930，逐列绝对差值依次为 0.0008、0.0009、0.0009 和 0.0006。把这些差值乘一百转写成百分点时分别为 0.08、0.09、0.09 和 0.06 个百分点。早期的共享底座基线 CVR 为 0.8714，而早期任务建模对照 OneRank 为 0.8827。两个比较的起点不同，因此报告时也应区分基础骨干扩容的收益与从强模型上继续优化的边际量。</p>
+<p>Avg. 列是所有使用 AUC 的任务的不加权均值，口径由原 caption 明确给出。DuoFormer 在该列为 0.8755，SMES 为 0.8742，绝对差值为 0.0013。按图中 DuoFormer 的四项简单平均会得到约 0.8888，与 0.8755 显然不同，因为还有未在这四列中展开的任务。大样本也无法抹平标签口径差异，其中直接购买和同店间接购买的事件归因、退款口径，都可能影响特征贡献和业务区间。复验时应至少保存四个单任务值及对应样本，也保存全 AUC 目标列表，才能重算表的 Avg.。</p>
+<p>成本两列给出稠密参数与训练 TFLOPs。DuoFormer 是 48.84M 和 2.42，OneRank 是 53.50M 和 10.72。在这对模型中，按表值计算的 FLOPs 降幅约为 77.4%，稠密参数少约 4.66M。对照换成 SMES 时，DuoFormer 参数少 10.78M，训练计算量却是 2.42 对 1.50 TFLOPs。低成本的 Shared-Bottom 和 MMoE 也有更低 TFLOPs。这组横向关系支持作者说其整体成本与较强的规模化骨干相近，也支持它在 OneRank 的特定对比上显著减少重复计算。将结论应用到部署场景时，还需统一候选数、批次大小、设备和服务算子，再测每请求延迟、吞吐及显存。</p>
+<p>表中传统基线有 Shared-Bottom、MMoE 与 PLE，规模化模型包含 WuKong、RankMixer、TokenMixer、OneTrans、OneRank、SMES 和 UniFormer。从报告结果可看到，规模化骨干普遍能让主要转化任务的 AUC 比基础共享底座更好，但性能和 FLOPs 排序并不是同一列。选择基线时把模型代际、参数数目和训练 FLOPs 都保留下来，可以避免拿最省的老模型做质量对照，或只拿最贵的模块做成本对照。论文没有报告线上打分校准，AUC 的排序改善与 CVR 预测值在流量切片上的校准误差也属于不同证据。</p>
+<h3 id="section-8">3.2 骨干改造与模块消融</h3>
+<p>作者先改造四个既有骨干来检验设计动机。RankMixer、TokenMixer 从第一 mixer 层开始做任务专属建模，后两种 UniFormer、OneRank 改为 hub 加多 facet 的结构。然后比较完整 DuoFormer 的七个消融，回答在具体双通道骨干内哪些部件解释了离线改善。</p>
+<figure><img alt="Figure 3：提前任务建模与加入 hub–facet 的性能和成本" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/4.jpg"/></figure>
+<p>图 3 的浅蓝柱是各骨干原始版本，深蓝是改造后。左面板是全 AUC 任务均值，使用窄范围截断坐标来展示模型之间较小的差距，中面板是稠密参数量，右面板是训练 TFLOPs。RankMixer、TokenMixer 的任务建模提前带来平均 AUC 上移，但模型参数分别只增加约 8.5% 和 6.9%，计算量分别约达到原来的 6.70 倍和 5.64 倍。这两对柱子的巨大 FLOPs 差来自分任务运行 mixer 重算特征交互，不能拿参数差估计训练预算。UniFormer、OneRank 改为 hub–facet 后的参数变化约为负 0.3% 和正 4.4%，FLOPs 分别约为 1.24 和 1.36 倍。二者在改造后平均 AUC 也上升，说明多视图角色在这些骨干上具备一定可迁移性。</p>
+<p>这四组柱子各自在同一骨干内成对比较，前两组改造的问题是任务在哪一层进入，后两组是任务表征有无角色层级。若直接横向比较两类改造的增益，模型底座、训练计算与操作对象都会同时变化。更有说服力的解释是提前建模有潜力，但复制完整 mixer 在当前实现会很贵，然后独立查看 hub–facet 即使不显著增加参数也能有所改善。右图中的倍数是作者训练 FLOPs 度量，额外 kernel、显存读写或分布式任务梯度计算对墙钟的影响还未展开。把结果迁入排序服务时，可以把“单份公共特征计算”和“沿边分配任务小算子”作为两条要在 profiler 中分别复核的路径，并控制任务数和输入长度随模型变化的影响。四组构造保持稠密参数大致接近各自基线，但没有控制为等训练计算，这一点会限制规模效应与机制效应的拆分。尤其是前两组，训练计算增加本身可能改善效果，需要和同等算力下单骨干加深的结果比较，才能判断早期分叉值不值得。</p>
+<figure><img alt="Figure 4：七种组件变体在 CVR 与 Dir-CVR 的对照" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/5.jpg"/></figure>
+<p>图 4 左右分别是 CVR 与 Dir-CVR，两边横轴都截取了局部 AUC 区间，读条形排序时应同时读标注。完整模型是 0.8839 与 0.8918。延后任务建模的 LS 版本为 0.8830、0.8910，去掉低秩特征适配的 FA 版本为 0.8831、0.8909。总体上这两组下降较大，分别对应任务状态较晚才出现、以及 query 仍任务化而公共键值缺少适配。这里能看到在保留任务查询后改 K/V 的额外贡献，但消融把键增量与值增量一起去掉，不能据此把下降分配到两者之间。平坦多 token 在同样 token 数下给到 0.8836、0.8916，比单 token 的 0.8832、0.8913 更高，完整角色结构又比平坦版多 0.0003、0.0002。这个对照比只比较单 token 更能隔离角色分工的额外效果。</p>
+<p>通信方面，关闭 hub 间项得到 0.8837、0.8915，放开跨任务 facet 读写得到 0.8834、0.8911。二者均较完整模型下降，前者支持保留任务级交流，后者支持限制更细粒度的跨任务暴露。该结果度量的是图 4 这一套模型与两个任务的单项移除效果，尚不足以推断每个业务目标的标签依赖顺序，也没有报告在更多模型尺度上两类通信的独立响应。去 CDGR 版本保持前向结构，得到 0.8832、0.8912，分别比完整设置低 0.0007、0.0006。这个对比提供了比跨模型主表更直接的路由训练证据。图里没有列出每个消融的种子区间，报告精确差值之外仍应保留重复训练稳定性未知的范围。</p>
+<p>如果要进一步拆解，先锁定共享 token 数、每任务状态数量、训练样本与 loss，由相同前向架构对照标准反传、仅衰减共享和双边路由。再对键和值分别禁用增量，记录四个转化任务、特征级冲突率，以及训练步耗时与显存变化。有些变体只移除一条连接，有些变体同时改变了计算路径和 token 粒度，不能把图 4 的下降相加去估计全部组件贡献。模块之间可能互补或替代，例如低秩增量更强时，相同路由温度带来的变化可能与当前版本不同。</p>
+<h3 id="section-9">3.3 规模、注意力诊断与线上测试</h3>
+<figure><img alt="Figure 5：稠密参数预算下的两项扩容曲线" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/6.jpg"/></figure>
+<p>图 5 左图是 CVR，右图是 Dir-CVR。横轴是稠密参数百万量级，图上的观测点约为 50M、100M、150M、200M，纵轴分别是对应任务的 AUC。完整模型的实线在四个观测范围都位于 RankMixer 与 UniFormer 的虚线之上。左图红色曲线从约 0.8839 升到约 0.889，右图从约 0.8918 升到接近 0.897。精确起点可与表 1 默认设置互证，其余点是从图估读。曲线并非严格等斜率，Dir-CVR 在中间两档上升更缓，最后一档再明显抬升。趋势支持两类状态共同在这段参数范围获益，数据尚不足以拟合可外推的扩容定律，更不能从这组线条推断哪一档在线单位 FLOP 最值。训练 FLOPs 与候选打分延迟在同一参数预算往往还随实现、层数和 token 数变化。把类似扩容结果用于资源计划时，应记录每个点的宽度、深度、激活量、同批次显存和服务侧 P95，而不是只从曲线末端选 AUC 最大点。</p>
+<p>附录另用两张可视化探查内部过程。第一张观察不同 facet 在特征上的条件权重及公共特征的总注意力质量，第二张分开观察任务修正对匹配分数与值向量的影响。两张图可与实验消融互相参照，里面的热度没有直接转化为业务收益。</p>
+<figure><img alt="Figure 6：任务视图跨层的特征注意力与 feature mass" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/7.jpg"/></figure>
+<p>图 6 每个格板的横轴按 User、Item、Context、Behavior 组织共享词元，纵轴是同一任务的多个 facet。CVR 与 Dir-CVR 各占一大行，早期、中层、最后一层依次并排。行内的配色已经在共享特征的子集内归一化，展示的是“给定看向共有特征时更关注其中哪一部分”。图上另外标出 feature mass，分母包含当前查询能看到的所有词元，才可估计有多少总注意力实际投给共享特征。CVR 的 feature mass 标注是 53%、64%、72%，Dir-CVR 是 55%、66%、75%。层数向后推进时，部分 facet 的高权重更集中，且每个任务相对于其 hub 和同任务 facet 的共享读取比重整体增加。条件热度与注意力质量两种口径都要读，单从某行颜色变深不能得出它增加了对所有公共特征的读取。</p>
+<p>还有一个需要复核的细节，实验默认配置说每个任务三个 facet，但附录图中每个任务清楚列出 Facet 1 到 Facet 4。论文未在图 6 所在段明确说明可视化采用哪个不同的配置。可把它理解为作者展示的可视诊断，尚不能确认它来自主表默认三视图的同一运行产物。注意力图中某列较亮只表示模型内部平均读出偏好，既不构成某特征对购买的因果作用，也不保证目标迁移时还会使用同一模式。</p>
+<figure><img alt="Figure 7：匹配 logit 的有符号修正与值向量的相对改变量" loading="lazy" src="../assets/images/duoformer-parallel-task-modeling/8.jpg"/></figure>
+<p>图 7 的横轴用匿名任务编号，纵轴按用户、商品、上下文和行为的特征分组展示各共享 token。左面板的色条是有符号的 logit 修正，范围约为负 0.4 到正 0.4，蓝色压低对应任务下的匹配，红色抬高。相同的用户或商品特征行在不同任务列可以呈现相反色彩。右面板是任务增量相对公共值投影的幅度，色条从零到约 0.35，因此蓝色深浅表现的是改变多少，不给出信息变化的正负方向。右片上较深的一格不必在左面板也有大修正。某服务如果只复刻值分支，便可能保留对某些内容的重写，却丢掉任务对该特征是否匹配的改变。相反只修改键，能改变读入概率，但不再改变读入的具体向量。图能佐证两种通道产生了不同类型的响应，却不能代替等预算单独去 K 或 V 的结果。</p>
+<p>线上部分作者在淘宝赞助搜索排序中做了七天 A/B，使用 5% 流量，报告转化率相对提高 1.40%、GMV 相对提高 1.41%，收藏率和加购率分别相对提高 2.62% 和 1.87%。这是一整套 DuoFormer 替换的实验，图 4 是离线消融，两者之间没有可将线上收益分配到单个部件的共同对照。论文没有列出各组绝对转化率、订单计数、GMV 方差、流量分桶单位和结果显著性区间，线上四项数字可作为落地证据，解读时不宜据此判断长期能否复现。搜索广告流量的位置、预算节奏、商家结构和退款回补的时间也可能影响可外推范围。</p>
+<h2 id="section-10">4. 总结</h2>
+<h3 id="section-11">4.1 对排序骨干的判断</h3>
+<p>DuoFormer 最有区分度的选择是在同一个骨干中同时维持两个边界。第一是公共特征计算只能依赖公共特征，多个任务能读取公共表示，但前向不向它写回。第二是任务间主要在 hub 层传递已经聚合的信息，同时让 facet 同共享特征交互。若已有精排模型因为共享编码过于统一、某些目标迟迟不能获得稳定的增益，可以先比较任务状态提前是否改善目标曲线，再核对是否需要任务条件的特征投影。图 3 的六倍量级重复计算说明，把同一个高容量 mixer 为每个任务执行一遍可能快速超出预算。图 4 则说明，即便控制前向结构或 token 数，角色和训练路由仍可能带来微小但可测的收益。</p>
+<p>另一项工程启发是训推可分别审计。CDGR 只在训练图起作用，适配分支则是服务路径的一部分。复现如果把任务增量一起移除，接口和单步成本可能更小，但所部署的前向已经改变，离线主表不再提供该版本的准确率承诺。可用同一权重、同一 batch 检查移除 stop-gradient 包装前后前向完全一致，再单独测门控与低秩投影对多候选场景的耗时。跨目标的标签一致性要从实际归因规则开始排查，特别是同店其他商品和退款处理，否则任务名称相同仍可能有不同的数据契约。</p>
+<h3 id="section-12">4.2 证据边界与后续验证</h3>
+<ol>
+<li><strong>样本和目标的外推。</strong> 离线来自一个平台约一个月的搜索广告，四个主任务互相关联。换到推荐信息流、观看时长或跨内容消费目标时，目标条件、反馈稀疏度和延迟分布都变了。优先按业务场景和关键标签分层比较同预算单任务与多任务骨干，保留 AUC 之外的校准和冷启动结果。</li>
+<li><strong>数据与统计口径。</strong> 正文未充分公开时间切分、不同任务的权重、各实验种子波动或线上实验的置信区间。论文给出方向和规模，无法据此独立估计重复实验时的离线方差或短线上结果的长期稳定性。进一步核对分流单位、目标基率、退款成熟窗口与实验前后候选构成，才能评估因果外推。</li>
+<li><strong>算力的度量范围。</strong> 主表训练 TFLOPs 只覆盖报告中的成本口径，参数量列又仅计稠密容量。模型服务时必须计算任务增量，训练需要额外获取逐任务方向签名，实际落地要看 kernel、通信、batch 与资源调度。建议记录标准反传与 CDGR 的训练时间、显存差，对同模型进行服务延迟分阶段跟踪。</li>
+<li><strong>视图解释与目标干扰。</strong> 主表默认三个 facet，而附录可视图显示四个。需要先核对可视化是哪个配置、聚合自多少请求，才能比较学习进度或复用视图可视化。hub 间互通可以依据业务依赖改为因果形式，作者未充分比较策略的泛化范围。当退款目标与其他转化目标分布突然变化时，还应测每层掩码和路由系数稳定性。</li>
+<li><strong>键与值的独立作用。</strong> 原论文将键值适配同时去除，只展示两种修正对应的内部热图。更直接的机制验证是依次保留仅键、仅值和二者，同时匹配大致相同的额外容量与训练步数。若只留一种也能取得相当效果，服务端有空间缩减任务增量成本，若两个各自在某些目标有效，则可用共同的分层观测验证条件差异。</li>
+</ol>
+<p>DuoFormer 可以被当作一个结构实验基线，同时保留单份公共骨干、显式任务读出通路和清晰的跨任务通信边。下一轮结果最值得优先补上按任务数和候选数扩张的训推成本、共同前向下的梯度路由细分，以及与真实标签成熟期匹配的线上对照。这样既能判断论文的边际 AUC 在本地有没有重现，也能区分一个有价值的共享设计与当前业务配置给予的偶然优势。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
