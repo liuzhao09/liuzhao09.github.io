@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>JS²：联合调度与投机解码缩短 Agent 任务完成时间 | liuzhao09</title>
+<meta content="用剩余步骤预测缩短队列，同时按近未来负载在独立的原生 SD/非 SD CUDA Graph 之间切换。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / js2-joint-agent-scheduling-speculation</p><h1 class="paper-title">JS²：联合调度与投机解码缩短 Agent 任务完成时间</h1><p class="paper-dek">用剩余步骤预测缩短队列，同时按近未来负载在独立的原生 SD/非 SD CUDA Graph 之间切换。</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">Agent调度</span><span class="tag">投机解码</span><span class="tag">2026-12-02</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>中山大学</dd></div><div><dt>记录日期</dt><dd>2026-12-02</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 从单轮解码到完整任务</a>
+<a class="toc-l2" href="#section-3">1.2 任务还有多少步</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 原生路径的迭代级切换</a>
+<a class="toc-l2" href="#section-6">2.2 以历史轨迹和增量状态估计剩余步数</a>
+<a class="toc-l2" href="#section-7">2.3 排序、负载估计及路径选择</a>
+<a class="toc-l1" href="#section-8">3. 实验结果</a>
+<a class="toc-l2" href="#section-9">3.1 回放和资源设置</a>
+<a class="toc-l2" href="#section-10">3.2 端到端主结果与尾部</a>
+<a class="toc-l2" href="#section-11">3.3 路径代价与组件消融</a>
+<a class="toc-l2" href="#section-12">3.4 负载阈值和切换核验</a>
+<a class="toc-l1" href="#section-13">4. 总结</a>
+<a class="toc-l2" href="#section-14">4.1 关键证据与局限</a>
+<a class="toc-l2" href="#section-15">4.2 可复用的验证切面</a></nav><article class="article markdown-body"><h1>JS²：联合调度与投机解码缩短 Agent 任务完成时间</h1>
+<p>Zijian Wen、Liangkun Chen、Jiamin Cao、Ennan Zhai、Songjun Huang、Xu Chen、Xiaoxi Zhang。第一作者来自中山大学，阿里巴巴集团参与合作。论文 v1 于北京时间 2026 年 11 月 28 日提交，进入美东时间 12 月 1 日的 arXiv 公告。本文为预印本，正式录用情况未独立核验。 <a href="https://arxiv.org/abs/2611.38629">论文原文</a></p>
+<p>作者 GitHub 仓库可访问，本轮阅读论文与审计原始图表，未运行代码或复现性能。 <a href="https://github.com/Wenz0101/JS2">作者实现</a></p>
+<p><strong style="color:#c2410c">大模型 Agent 要交替进行模型推理和工具操作。随着并发增大，影响完整任务完成时间的瓶颈由解码转向排队，而间歇性的工具操作又导致在线批量波动。引擎内自适应投机和应用层任务调度各自处理一部分问题，尚需协调何时完成任务与何时使用投机解码。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 从单轮解码到完整任务</h3>
+<p>传统连续批处理负责接收一次大模型调用，随后预填充提示、进入逐 token 解码，结束后释放当前请求的运行资格。Agent 的用户入口往往覆盖多轮调用。模型输出可能只是下一步所需的工具请求，应用要等工具结果、整理观察，再让同一个任务进入下一次模型调用。此时 GPU 可以服务其他任务，新一批请求也会持续到达。前一轮模型调用结束，只说明这一轮退出，用户的完整任务还可能等待工具、等待下一次模型调用或者等待最终响应。要评估调度策略，必须让任务 ID 贯穿每一轮才能将这些片段合成任务完成时间 JCT，并同时记录子请求推理时长。一个请求指标变好，可能来自模型阶段加速，也可能来自把等待提前或转移到另一个队列。</p>
+<p>投机解码用一个轻量草稿机制提出多个候选 token，目标模型在一轮并行验证这些候选，通过的序列能减少目标模型的迭代数。小批量时目标模型的单步计算存在可利用的并行或访存余量，额外验证的成本有机会被接受长度摊薄。批量很大时，目标模型已经处理更多 token 与缓存，草稿和验证可能把运行推向更重的计算或内存负荷。即使算法仍然允许把草稿长度调小，现有实现若继续走原投机执行通路，校验、控制或数据路径中的一部分开销仍可能留下。也因此，需要区分选择草稿长度与彻底切换到原生自回归图两个动作。部署中还要核验模式真正生效在哪次迭代，控制面已记录开关与工作线程已执行另一份图存在一个边界。</p>
+<figure><img alt="Figure 3" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/3.jpg"/></figure>
+<p>图 3 左侧把并发度 16、32、64 和 128 下的大模型相关时钟按 Queue、Prefill、Decode 分成三个比例。低并发两列绝大部分为解码，右端并发 128 的排队部分成为最大块。这里看的是占比，无法仅用柱高安排延迟预算：高并发下即使解码占比下降，其绝对值也可能增加。左图有助于判断一次改造首先命中哪个环节。右侧以运行时间为横轴、引擎批大小为纵轴，对比原先调度和 SRTF 型次序。橙蓝两条曲线都出现高批平台，蓝线在若干时刻更早降到虚线示意的投机阈值以下，观察窗口内也留出更长的低批区间。虚线只用于说明该场景下的控制界面，部署阈值须独立按模型、设备和引擎测得。两幅图结合表明，一个在高压时优先缩短任务排队的策略，还有可能在稍后改变投机解码的可用时间；只汇总全程平均 batch 会把这个变化抹掉。</p>
+<p>作者在附录 A 补充不同任务的模型耗时占比。Web Search 的 2WikiMultiHopQA、Bamboogle、HotpotQA 分别为 60.46%、66.95%、71.56%，MBPP 编程为 99.87%。这些比例说明，被选择的任务中模型侧占有较大的干预空间；它们来自特定工具环境，相同工作流若增加外部抓取或工具执行时延，JCT 的主要成本会重新分布。一个近乎无工具开销的序列足以暴露 GPU 设置差异，另一个工具间隔长且聚集回流的轨迹则更适合验证调度。把这两个场景混成一种“Agent 请求”会让推理引擎的单机容量与应用任务的完成速率失去解释依据。</p>
+<h3 id="section-3">1.2 任务还有多少步</h3>
+<p>请求级最短剩余时间策略更擅长决定眼前的候选模型请求先运行哪一个。Agent 应用需要知道，如果优先某个当前较长的模型请求，背后的任务是否已经接近完成。短 prompt 也可能处在工作流前一轮，退出服务后很快回来；稍长的请求反而可能是最后一轮。预测精确剩余时长要知道后续每轮生成多长、工具执行多久及届时队列是否空闲，而给定工作流和工作负载以后，完成任务通常需要的模型调用次数可以由历史统计近似。本文以剩余模型调用数作为排序特征，并把 Agent 在最近两轮是否发生错误、重试等状态带入匹配。它回答的是同批待处理任务里哪些较短，资源不足时才更容易观测到这种排序的实际价值。</p>
+<figure><img alt="Figure 2" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/4.jpg"/></figure>
+<p>图 2 纵轴是样本百分比，横轴是完成任务的总步骤数。第一行的 AgentFlow 搜索在多个较长步数处有质量，尤其右端约十七步；同一行中 ReAct 的命令生成任务集中于较短的少数步，而 ReAct 的 SQL 中间几档更突出。第二行的工作流与目标变化后，分布形状继续变化，说明只用产品线或模型身份汇总不足以得到可靠的先验。第三行固定 ReAct 和同一负载，换三个数据子集后，最高概率仍在早期步骤，尾部占比各有不同。这支持在相近条件下借用历史统计，也同时提醒历史可能掩盖当前任务是否已进入重试。由于纵轴是各自窗口内占比，而且样本数与工作流构成不同，不能将九张图的峰高直接拼合成线上总体先验。工程迁移时，任务终止、超时和中途丢弃还应分别定义，避免只存成功路径造成剩余步数低估。</p>
+<p>还有一对相互作用需要在上线前隔离。优先短任务减少其未来回到模型队列的次数，后续批大小及草稿收益可能一起变化。与此同时，抢先完成短任务会改变长任务拿到服务槽的时机，在持续压力下可能加大等待偏差。图 3 的低批窗口和图 2 的步数集中只说明可以构建联合启发式，无法给出单条任务的等待上界。阅读下面的方法时，宜分别跟踪模型正在运行的请求数、应用路由层等待恢复的请求数、已经处于工具等待的任务数，以及最终交付的任务数。前两项被本文的具体控制逻辑使用，后两项则影响测量对齐和业务结论。</p>
+<p>例如，分析一次工具同时回流之前的排队峰值时，应判断究竟有多少任务确实开始了下一步，又有多少只是放进候选队列等待可用批槽。这两类计数若混用，可能把已经出队的任务算回等待，或者把应用恢复延迟错当成引擎阻塞。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 原生路径的迭代级切换</h3>
+<figure><img alt="Figure 1" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/1.jpg"/></figure>
+<p>图 1 左列标记工作负载和工作流两类信息。工作负载对应任务目标，工作流对应如何规划和调用模型，两者共同决定历史匹配的口径。第二块先从新进模型请求提取字段，再调用历史统计估计任务剩余步数，优先级调度器将候选发到推理引擎。引擎仍拥有连续批处理、运行批和目标模型；自身的运行状态与路由侧的请求信息流向下方自适应控制器。控制器先从离线测量得到有利的批量区间，再从在线监测靠近阈值时决定下一次运行哪条图。右侧 Graph A 表示目标模型直接自回归生成，Graph B 表示草稿生成加目标模型并行验证，两条图共享目标模型。第三、第四块交换的是运行状态和切换指令，不会用剩余步数预测值替代 token 接受判断。需要在实现中分别核对：收到上层控制指令时等待队列尚未完全落入运行批，因而工作线程看到的是由调度器在迭代边界转换后的实际图。</p>
+<p>切换接口将控制策略与引擎路径解耦。引擎接收控制信号后记录目标模式，当前模式继续执行本轮，等下一轮边界才让 worker 选择对应的 CUDA Graph。初始化时预备两份执行图；如果已经采用自适应草稿长度，它仍可在投机图内部改变配置。<strong style="color:#2563eb">这使实际执行的原生模式可由上层决定，同时保留投机模式内部的草稿选择。</strong> 本文并未重新训练目标模型，也无需另训一个预测 Agent 剩余步数的神经网络。离线准备来自已有轨迹和推理基准，在线改动在路由调度与引擎版本间的字段和切换接口。双图策略还要关心捕获的 batch 形状、内存分配、共享权重和可能的状态同步，表 1 报的是关闭投机后执行开销，不能替代对图资源峰值的测量。</p>
+<figure><img alt="Figure 4" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/5.jpg"/></figure>
+<p>图 4 以四个代表性迭代画出状态变化。第一帧中引擎此轮使用投机图，调度器根据变重的批量把下一轮标为非投机。下一帧工作线程真的选择非投机图，此时先前任务没有因切换而在本轮中间断。随后一段省略的迭代中，运行批由高位下降，控制器向调度器发信号；回到投机图也发生在收到信号后的下一次迭代。图中括号拆为已经运行和新增一类请求，区别于总的等待数。两处开关表明控制器要估计生效时负载。图中第 100 和第 101 次迭代是示范位置，并非论文要求固定等待一百轮。若灰度测试只记录下发开关的时间，可能把决策到生效的延迟误计入图性能，最好同时记录迭代号、控制活动模式和实际 worker 图名。初期还需检查从投机图退出再回来时缓存是否连续，尤其是新到与续跑请求混排。</p>
+<h3 id="section-6">2.2 以历史轨迹和增量状态估计剩余步数</h3>
+<p>预测器使用应用传来的任务元数据和新增交互片段。解析范围只涵盖上一个模型请求之后附加的信息，避免把更早的错误文本反复认作当前状态。局部关键词用四个二值位表达，几类标志可以同时成立。若有显式计划则再读出总步骤数。原文在第 3.2 节将这些输入组织为</p>
+<div class="math-display">$$
+s_k=(e_k,r_k,c_k,t_k),\qquad
+x_j^k=(w,f,k,s_{k-1},s_k,P).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$j$</span> 是任务标识，<span class="math-inline">$k$</span> 是它当前执行的模型步骤，<span class="math-inline">$w$</span> 表示工作负载、<span class="math-inline">$f$</span> 表示工作流。<span class="math-inline">$e_k,r_k,c_k,t_k$</span> 依次表示新增交互片段是否含出错、重试、完成、终止信号。<span class="math-inline">$s_{k-1}$</span> 和 <span class="math-inline">$s_k$</span> 是前一轮、当前轮的状态向量。<span class="math-inline">$P$</span> 为可用计划的总步数，缺失时由历史统计分支接手。若任务只在工具恢复时进入模型调度，匹配的进度需要由应用发送并按逻辑轮次更新。</p>
+<figure><img alt="Figure 5" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/6.jpg"/></figure>
+<p>图 5 将输入示例分成可选计划、前一步工具输出和本步工具输出。右侧先提取工作流、负载和步号，再解析两段新增状态。左侧前一步出现错误与重试，于是相应状态位同时是 1；本轮出现成功，则举例仅置完成位。示例计划标出五步，因而下面的执行上下文同时包含状态迁移和显式步数。这里的成功信号是轻量文本特征，不能单凭关键词认定业务任务最终成功，也没有要求代理替换任务结束事件。给定生产应用若能提供结构化状态，就可在同一预测思路下替代关键词输入，并观察来自用户内容的文本会不会误触发状态。在缺失计划的工作流中，前后两轮状态减少了仅看总任务标签时的分布混合；工作流版本更新、工具替换和提示模板改变都会使相似历史记录的解释发生变化。</p>
+<p>有计划的情况用计划步数减当前步数。对无计划任务，从完成的历史轨迹中按逐步回退的匹配键构造参考组，将剩余步数取均值。</p>
+<div class="math-display">$$
+\Phi_j=\frac{1}{\left|\mathcal H(x_j^k)\right|}
+\sum_{i\in \mathcal H(x_j^k)}(N_i-k).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\Phi_j$</span> 为当前任务预计还会产生的模型调用数，<span class="math-inline">$N_i$</span> 是历史任务 <span class="math-inline">$i$</span> 的已知总步数，<span class="math-inline">$\mathcal H(x_j^k)$</span> 为当前执行上下文检索出的非空历史匹配集。检索先匹配工作负载、工作流、步号和两步状态；无样本时省去前一步状态，再省去当前状态。均值是一种便宜的顺序统计，极端长历史会抬高小分组预测。若最粗键也没有数据，原文没有给出跨新工作流的通用估计规则，冷启需要另行决定。剩余步数也同未来等待成本有区别，两个工作流的每步耗时分布不一样时，要同时做预测质量和跨组公平性回放。</p>
+<h3 id="section-7">2.3 排序、负载估计及路径选择</h3>
+<p>目标函数先写单条串行 Agent 任务的端到端时钟，再定义在依赖和容量受限时最小化平均时钟。这里将最后一次模型请求视作流程结束，工具开销只加到倒数第二步。只有当前一轮和工具处理结束时，下一模型请求才可调度。</p>
+<div class="math-display">$$
+\mathrm{JCT}_{\pi}(R_i)=
+\sum_{k=1}^{K_i}
+\left[T_{\pi}^{\mathrm{Queue}}(S_i^k)+T_{\pi}^{\mathrm{LLM}}(S_i^k)\right]
++\sum_{k=1}^{K_i-1}T^{\mathrm{Tool}}(S_i^k),
+\qquad
+\pi^*=\arg\min_{\pi\in\Pi}\frac{1}{|\mathcal R|}
+\sum_{R_i\in\mathcal R}\mathrm{JCT}_{\pi}(R_i).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$R_i$</span> 是任务，<span class="math-inline">$S_i^k$</span> 是它的第 <span class="math-inline">$k$</span> 次模型步骤，<span class="math-inline">$K_i$</span> 是总步数。<span class="math-inline">$T^{\mathrm{Queue}}$</span> 表示排队，<span class="math-inline">$T^{\mathrm{LLM}}$</span> 表示模型推理，<span class="math-inline">$T^{\mathrm{Tool}}$</span> 表示工具耗时；<span class="math-inline">$\pi$</span> 为联合策略，<span class="math-inline">$\Pi$</span> 为满足资源容量和步骤依赖的候选策略集合，<span class="math-inline">$\mathcal R$</span> 是任务集。最小平均值并没有对尾部或超时作显式优化。实际生产如果把最终工具结果返回也计入任务终点，需要追加那个时段，避免和论文分母混淆。</p>
+<p>引擎侧先从设备与模型实测确定使投机至少持平的最大批大小，选择下一迭代路径。路由端只在待进入或待恢复任务之间根据预测值挑选，已经运行的迭代不会被该动作立刻中止。</p>
+<div class="math-display">$$
+\hat B=B_{\mathrm{running}}+B_{\mathrm{resume}},\qquad
+\operatorname{Path}=
+\begin{cases}
+\mathrm{SD},&amp;\hat B\leq B^*,\\
+\mathrm{Non\text{-}SD},&amp;\hat B&gt;B^*.
+\end{cases}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$B_{\mathrm{running}}$</span> 是当前引擎运行批大小，<span class="math-inline">$B_{\mathrm{resume}}$</span> 是路由侧计划恢复执行的请求数；两项合并近似下一次迭代的大小。<span class="math-inline">$B^*$</span> 根据离线速度曲线标定，<span class="math-inline">$\operatorname{Path}$</span> 是会通过外部接口传给目标模式的选择。代码接口可以接入其他控制策略；本文验证的是这个以批大小为主的阈值。在接受率突然变化、下一步新增大量新任务或工具恢复时序有噪声时，需要验证阈值对该情况的适用性而非假设准确预知下一批。</p>
+<div class="math-display">$$
+j^*=\arg\min_{j\in\mathcal Q}\Phi_j.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal Q$</span> 为等待调度的任务，<span class="math-inline">$\Phi_j$</span> 是预测剩余模型步数，<span class="math-inline">$j^*$</span> 是优先接手的任务。路由侧若优先完成一个短任务，未来竞争模型槽的调用就可能减少，使引擎回落到 <span class="math-inline">$B^*$</span> 以下的时机提前。这个反馈使得单独开投机、单独做剩余步调度和两者同时做会产生不同的等待与解码分解。生产需要分别重放四组，并对长任务保留过期和超时统计。</p>
+<figure><img alt="Figure 6" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/7.jpg"/></figure>
+<p>图 6 用四个示意任务近似这种反馈。最上一行给每个任务的步骤数、每步模型和工具耗时及 KV 单位。示意引擎容量十二个 KV 单位，带色实心条是模型执行，虚线部分是工具执行等待，绿色表示处在允许投机的独占运行区间。按单请求 SRTF、原 ThunderAgent 和 JS² 组织顺序，允许投机的时段分别为 1.5、1.0、4.5 秒。平均 JCT 在无投机时分别为 13.00、13.00 和 12.75 秒；可投机时转成 12.81、12.88 和 11.88 秒。该构造例中 JS² 完成最后一条任务的时间反而更长，提前交付若干短任务与最后一条任务的结束时钟可以朝不同方向移动。它用固定成本展示调度如何改变批量轨迹；线上连续到达下要另测不同长短任务在尾部的代价，因此图 8 的尾部数据与图 6 的示意作用需要分开读。</p>
+<h2 id="section-8">3. 实验结果</h2>
+<h3 id="section-9">3.1 回放和资源设置</h3>
+<p>两个四卡服务器分别配备 RTX 4090 24GB PCIe 4.0 和 A100-SXM4 80GB NVLink 3.0。模型为 Qwen3-14B、Qwen3-32B、Llama-3.3-70B-Instruct。任务分别从 MBPP、2WikiMultiHopQA、NL2Bash、Spider 来覆盖程序理解与生成、多跳检索、命令和 SQL 等工作负载，组织方式包含 ReAct、Plan-and-Solve、AgentFlow。论文使用一千条任务执行轨迹，六个工作负载与工作流组合，平均每请求提示 1,504 tokens、每任务 6.49 步。比如 AgentFlow 搜索平均 12.84 步，ReAct 的 SQL 平均 4.79 步但输入更长。这里的任务轨迹规模与表 5 的公开到达时序计数不是一个口径。端到端对照为 ThunderAgent 原生非投机、固定投机、使用 vLLM Dynamic SD 和使用 SGLang Adaptive SD。JS² 在 vLLM 与 SGLang 的执行侧加入接口，在 ThunderAgent 调度侧改任务优先级。没有在所有模型平台轨迹上做完整笛卡尔积。</p>
+<figure><img alt="Table 5" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/14.jpg"/></figure>
+<p>表 5 是到达过程的描述，而非在线业务 A/B 的样本。Azure 约 57.27 分钟，8,819 个请求，逐分钟平均 152.05、峰值 632，峰值发生在第 14 分钟。Qwen-Bailian 约 119.99 分钟，43,058 个请求，表列每分钟平均 358.82、峰值 488，峰值在第 113 分钟。前者峰均比约 4.16，后者平均流量超过前者两倍，但尖峰相对自己的均值并不大。论文采用的是这些真实到达时戳，再用实验设定的 Agent 任务和设备重放；这种分工可以复核到达波动怎样影响并发，不代表源服务也用了相同的草稿模型、工具执行时间和用户任务组成。论文的机制推断是，突发模式会在忙闲间反复跨越门槛，平缓高压则使队列较长、原生非投机路径和任务级排序更重要。要判断哪项主导，须在固定同一到达时序后做组件消融，不能只比较两份轨迹的收益大小。部署可另报峰值到达后队列开始增长、清空和恢复投机的三段时钟。</p>
+<figure><img alt="Table 7" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/15.jpg"/></figure>
+<p>表 7 的权重和 KV 缓存列按每 GPU 的 GiB 表示，KV tokens 和可支持请求是所列配置的总量估计。4090 14B 为 TP2，32B 为 TP4，KV 预算每卡分别 4.45 和 3.38 GiB，对应约 56,944 和 54,544 个 token 容量，按平均提示长度约可支持 38、36 个并发请求。A100 上 14B TP1、32B TP2 和 70B TP4 的容量估算约 156、183、276。该列来自 KV token 容量除以表 6 的平均输入长度，四舍五入后便于比较，不能据此承诺长尾任务也能达到相同并发数。模型生成过程中 KV 还会增长，越长的提示或生成会留住越多缓存，恢复已暂停任务也受制于实际页分配。在跨平台平均 JCT 中同时变动卡型号、显存、拓扑和 TP，论文以两个资源档描述空间，而单因素带宽或单 GPU 性能不能直接从跨档比较得出。为了复现，需报告每种工作负载的提示和生成分布，以及瞬时原始输入与模型并发。</p>
+<h3 id="section-10">3.2 端到端主结果与尾部</h3>
+<figure><img alt="Figure 7" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/8.jpg"/></figure>
+<p>图 7 包含七幅平均 JCT 柱状图，纵轴是秒且各子图刻度不同，标红的倍数相对该子图最好的已有基线。4090 上 Azure 的 Qwen3 14B TP2 和 32B TP4 分别为 1.64×、1.31×，Qwen-Bailian 在同样两个模型配置为 1.88×、2.10×。后一上界需要同时保留四张 4090 的 TP4、32B、Qwen-Bailian 持续负载和平均任务时钟四个限定。A100 的三组采用 Azure，标红结果分别为 1.27×、1.25×、1.18×。基线也随配置改变，4090 组的原生非投机通常更有竞争力，A100 上可见自适应投机成为更强对照的情况。柱图没有一条与整个七配置共用的基线，也没有对一次 token 解码报同样大的降低。高压组的调度收益可能来自队伍及时交付并减少后续模型调用参与竞争，这不会在单模型请求压测里显现。反过来，模型推理显著快而任务大量等待外部工具时，平均 JCT 的上界也应重新计算。图中的每组值适合写入设备和负载矩阵，部署预算不可直接套用峰值倍数。</p>
+<figure><img alt="Figure 8" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/9.jpg"/></figure>
+<p>图 8 上排报 P95 JCT，下排报完整任务的 jobs/s，均限定三个 A100 配置和两个自适应投机基线。Qwen3 14B TP1 的 JS² P95 为 159.3 秒，对 SGLang-ASD 171.2 秒、vLLM-DSD 210.0 秒。32B TP2 是 177.6 秒，对 185.7、215.2 秒。70B TP4 是 176.2 秒，对 187.0、206.1 秒。吞吐分别为 2.80、2.78、2.76 jobs/s；特别是 70B 对 vLLM-DSD 的 2.79 jobs/s 略低。观察到的尾时下降和吞吐相近同时成立，图 7 的均值加速不能换算成吞吐倍数。图 8 也没有单列 4090 的 P95，因此只支持 A100 图示范围内改善相对尾部。即便全体任务 P95 更好，也没有分开很长、频繁重试或无历史的工作流。更靠尾端的队列饥饿要用 P99、超时比例和按长度分层的完成率观察，尤其要把超时从成功任务内的完成时间统计中明确拆出。原文只提供了该集合下的相对证据，不要求业务忽略资源公平。</p>
+<p>Azure 和 Qwen-Bailian 的不同到达过程依赖硬件容量而产生排队。就算请求数相同，GPU 中可分配的剩余 KV、暂停任务恢复机制和连续批的调度窗口都会改变当前真实 <span class="math-inline">$B_{\mathrm{running}}$</span>。论文没有发布用于估算短任务优先对每个应用业务结果影响的生产在线指标。能从实验确认的是，按这些轨迹重放和设备组合，多种调度及投机方案在 JCT 上存在可辨别差异。上线试验应把策略、模型版本、草稿配置、实际峰值和完成回调时间同时写入每次测量。若存在真实用户画像和优先级，还要锁定或匹配这些业务维度，否则入队顺序变动会影响指标解释。</p>
+<h3 id="section-11">3.3 路径代价与组件消融</h3>
+<figure><img alt="Table 1" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/2.jpg"/></figure>
+<p>表 1 将关闭投机后仍需要的额外执行代价统一到各引擎对应的原生非投机分母。vLLM-DSD 和 SGLang-ASD 支持投机路径而空缺显式原生 non-SD 路径，两行开销分别为 13.7%–34.9% 和 4.9%–13.2%。JS² 两条路径均可执行，测到 0.6%–3.7%。这项证据的作用是识别关闭投机时的实际计算路径与名义策略，说明调窄草稿长度只能减少一部分代价。它并未把每个百分比进一步拆到 CUDA Graph 捕获、调度信号传递及缓存同步，也不会告知高负载中可关闭多长时间。对于一个已有开关的线上系统，需先测试控制指令被 worker 执行的迭代，并记录相同上下文同一批量时的 latency。把表 1 看成纯增量时间时，还应锁定原生非投机的精确引擎版本和内核配置，避免从区间宽度反推未报告的分布。</p>
+<figure><img alt="Table 2" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/10.jpg"/></figure>
+<p>表 2 评估预测器适合做优先级排序的程度，依次列评估条目数、两两顺序准确率和真实最短 10% 的召回率。Plan-and-Solve 有显式计划，在 2,167 项上的两个指标都是 1。AgentFlow 3,504 项上分别为 0.748、0.630，ReAct 1,611 项为 0.756、0.673。合并 7,282 项为 0.841、0.822。混合值并非对三列简单平均，同组、跨组的排序对和最短集合在混合时均重新形成。指标验证优先顺序仍包含信息，但并未说明同样高的统计准确率对应同样短的等待。当错误集中于原本最短的一组时，系统可能失去这批任务原先能迅速释放的 slots，尤其是在高压下。评估自有调度器时，可进一步分层记录错误缩短预测与错误拉长预测的代价，以及从最近两轮状态回退到负载级索引的比例。总准确率可能由容易区分的工作流拉高，而本来难分的 ReAct 仍需优化。</p>
+<figure><img alt="Figure 9" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/11.jpg"/></figure>
+<p>图 9 固定 Qwen3-14B、A100 TP1 与图 7(e) 设置。第一行为 82.5 秒 ThunderAgent。第二行仅加现有自适应投机为 72.0 秒，第三行仍用原有调度并切到 JS² 的双图控制为 64.6 秒。第三行对第二行减少 7.4 秒，论文将这部分主要联系到低开销原生非投机模式。第四行只改成 JS² 调度而不启用投机为 55.1 秒，较原版约 1.50×。第五行同时部署两者为 44.5 秒，对第三行约 1.45×，对第一行约降低 46%。第六行用真实剩余步数为 oracle 得 43.0 秒，完整预测策略与 oracle 相差约 3.5%。右栏大部分百分比相对第一行，最后一个间距的分母是 oracle。不能从此图把两个百分比相加，也不能把与 oracle 的差距当成该策略对全局最优调度的上界，因为 oracle 也沿用同一调度准则并未解决目标函数的全局优化问题。实验可更具体地区分改执行路径与改队列的配对效果；其他现有 Agent 调度器或草稿算法仍需相同配置再做对照。</p>
+<h3 id="section-12">3.4 负载阈值和切换核验</h3>
+<figure><img alt="Figure 10" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/12.jpg"/></figure>
+<p>图 10 横轴是 batch size、纵轴是相对非投机路径的加速。在图中参考线 1 附近，4090 的 14B TP2、32B TP4 的盈亏批量分别约 36、28，A100 的 14B TP1、32B TP2、70B TP4 分别约 52、40、64。不同模型、TP 和显存环境同时改变阈值，不能把这份列表当硬件常数。下图换草稿长度一到五，最佳的长度随着批量变化；低批中较长草稿有时能赚到更大的单步接受，高批的几条线逐渐靠近参考线，部分掉到下面，也能看到某一条曲线在个别测点仍略有正收益。因而控制逻辑要按引擎真实配置重新 profile，并在采到的接受率分布下看收益是否保持。如果策略仍被迫留在同一投机图，长度调到最短也可能遇到负收益。作者观察较强平台上比较容易维持收益，但上线设定阈值还要考虑持续批形状、冷启动与周期性工具回流，建议盯切换次数、切换后首步开销和错判方向。</p>
+<figure><img alt="Table 4" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/13.jpg"/></figure>
+<p>表 4 的证据不是正确率榜单，而是在确定性解码条件下对照两个执行路径输出 token 是否一致。作者说明温度为 0、top-k 为 1 时，存在内核数值路径不同进而生成稍异 token 的情况，因而把逐 token 对照用于辨别实际执行图。vLLM 的 Dynamic SD 和 SGLang 的 Adaptive SD 在 draft_len=0 时与各自原生非投机结果不一致，却与原生投机的结果一致。JS² 的两种模式分别与对应的原生模式一致。这个表支持双图真的切换了路径，不表示两种 JS² 模式互相逐 token 相同，也不等于任何投机切换都保持所有应用结果。业务端若有需完整复现的顺序和输出约束，应以生产采样参数、真实服务编译方式、切换前后 acceptance 与实际输出分别回放，尤其检查模式在同一任务中的交错。即使某次逐 token 相同，也应记录 worker 执行图与运行数据，作为实际生效的直接证据。</p>
+<p>附录表 8 另给单请求调度平均成本，ThunderAgent 为 0.05086 ms、JS² 为 0.13189 ms，增加 0.08103 ms。它测了包括新增步数预测的处理代价；批量暂停队列重新排序则另有尺度。</p>
+<figure><img alt="Table 9" loading="lazy" src="../assets/images/js2-joint-agent-scheduling-speculation/16.jpg"/></figure>
+<p>表 9 在 10、100、1,000、10,000 队列规模下报告两种排序时间和增量。队列从 1,000 增到 10,000 时，JS² 由 0.7855 升到 9.0944 ms，而 ThunderAgent 由 0.4815 升到 5.8395 ms，增量从 0.3040 到 3.2549 ms。表 8 的 0.08103 ms 每请求与这里一整次暂停队列排序的毫秒量不可相加，除非还测出调度轮的触发频率及同时服务的实际请求数。作者认为排序成本在所试的典型周期内较小，但该结论依赖控制线程性能、频率和实际队长。短尾几毫秒的推理子请求如果频繁触发大队列重排，CPU 排序可能从微小成本变成可观测尾部。上线测量时应同时记录路由 CPU 利用率、定时周期、一次触发处理的任务数和实际排队等待。也应确认暂停态与工具等待态不会被重复计数，否则估算下一轮批大小会误判可投机区间。</p>
+<h2 id="section-13">4. 总结</h2>
+<h3 id="section-14">4.1 关键证据与局限</h3>
+<p>这篇研究提出的是应用任务顺序和推理执行图之间的联合控制。服务高压时，它选择短剩余模型序列的任务及原生非投机路径；部分任务完成后，负载估计回落可以重新使用投机。图 7 的主要结果是按各配置最强基线观察到 1.18–2.10× 平均 JCT 加速，图 9 给出固定配置的组件区分，图 8 用另外三组 A100 的 P95 和 jobs/s 给出伴随指标。相对原生图的代价和 token 对照回答的是执行路径是否真实变化。组合起来，能看到原生模式开关、步骤估计排序和端到端任务时钟这三个环节之间的证据链。</p>
+<p>局限之一是估计器依赖已完成任务和相近历史上下文。对新工作流或偏向保留成功任务的历史样本，平均剩余步数会失准，选择压低什么任务的顺序也需要公平约束。第二，方法假设模型步骤大体串行，其他节点具有依赖而可并行时，重点应变成剩余关键路径及峰值资源，并且多工具同时恢复会改变下轮批量。第三，判断投机有利与否主要使用 batch size 阈值，同样的批量可能包含不同提示、草稿接受率和设备压力，已测出的五种盈亏点不适用于所有版本。第四，论文上线对照以公开到达时序重放为主，未见跨平台 P99、失败任务分层和长期资源公平证据。第五，切换已有路径所需执行协议与图资源成本会因新型草稿方法改变，作者也把 DFlash 和 DSpark 的兼容性作为继续研究事项。</p>
+<h3 id="section-15">4.2 可复用的验证切面</h3>
+<p>工程初测可先把任务标识和工作流版本关联起来，依次记录应用到达、模型入队、执行、退出、工具进入与结束、真实任务交付。聚合多条串行轨迹后，在已通过一致性验证的引擎上先回放原到达时戳，按实际模型负载分层比较原调度、仅改优先级、仅改切换模式、两者结合。每组同时保留公平切面，例如长任务得不到槽位的最长时间、重复重试事件和超时比例。使用同一原始回放而非对照异日流量，有助于隔离队列负载对单 token 推理时钟的影响。</p>
+<p>第二个切面是保留真实的模式下发与 worker 生效两套时间。当观察到批量变重却没有收益时，可沿实际 Graph 序列区分错误阈值和执行图未切换。只有在跑过多批量、不同提示长短和草稿接受率后才把某一阈值带到续跑。估计下一轮负载时可加入预计恢复数误差，并校验几种不同强度的流量波形。若业务任务同时有明确交付 SLA，路径控制只优化算子时间，队列策略还需要单独给长任务留出合理服务机会。</p>
+<p>第三个切面是把预测器当作可更新的统计组件。先保存按工作流、任务类型和步骤的预测误差与最短任务真实排序，监测历史键缺失或频繁回退。加入新版本时约定等到积累足够代表性样本再收敛优先级。对于并行任务，分别度量串行剩余步数跟看见的最长依赖链，采样路由器无法确定的等待时间，评估任务是否依旧适合按调用次数分组。能达到的生产目标应由完整任务 ACK、成功率和耗时尾部确认，而非单次引擎接收或阶段性返回的计数。 同时保存被提前中止的轨迹和用户主动取消的事件，便于识别短任务优先是否只改善成功样本的表面均值。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

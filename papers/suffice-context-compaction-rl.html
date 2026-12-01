@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>SuffiCE：用参考后缀为 Agent 上下文压缩分配奖励 | liuzhao09</title>
+<meta content="延后应用生成的摘要以取得完整上下文参考后缀，比较同一批动作在原上下文与摘要上下文的概率，为摘要轮赋局部信用。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / suffice-context-compaction-rl</p><h1 class="paper-title">SuffiCE：用参考后缀为 Agent 上下文压缩分配奖励</h1><p class="paper-dek">延后应用生成的摘要以取得完整上下文参考后缀，比较同一批动作在原上下文与摘要上下文的概率，为摘要轮赋局部信用。</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">Agent强化学习</span><span class="tag">上下文压缩</span><span class="tag">2026-12-02</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>香港中文大学</dd></div><div><dt>记录日期</dt><dd>2026-12-02</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 工具环境加长了轨迹，也扩大了工作上下文</a>
+<a class="toc-l2" href="#section-3">1.2 终局奖励中的摘要信用</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 延迟应用摘要</a>
+<a class="toc-l2" href="#section-6">2.2 相容分和摘要长度惩罚</a>
+<a class="toc-l2" href="#section-7">2.3 组内摘要优势与策略目标</a>
+<a class="toc-l1" href="#section-8">3. 实验结果</a>
+<a class="toc-l2" href="#section-9">3.1 环境、骨干与评估口径</a>
+<a class="toc-l2" href="#section-10">3.2 环境主结果</a>
+<a class="toc-l2" href="#section-11">3.3 摘要策略和局部奖励消融</a>
+<a class="toc-l2" href="#section-12">3.4 学到的摘要会保留什么</a>
+<a class="toc-l2" href="#section-13">3.5 每步训练时钟与有效上下文</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 本文最实用的实验结论</a>
+<a class="toc-l2" href="#section-16">4.2 局限</a>
+<a class="toc-l2" href="#section-17">4.3 后续优先验证</a></nav><article class="article markdown-body"><h1>SuffiCE：用参考后缀为 Agent 上下文压缩分配奖励</h1>
+<p>Xiangyuan Xue、Yifan Zhou 等合作完成，第一作者来自香港中文大学，其他机构包括佐治亚大学、上海交通大学和牛津大学。论文属于大模型 Agent 强化学习，首版于北京时间 2026 年 11 月 30 日提交，见 12 月 1 日美东公告。作者的检查点集合可访问。论文标注的 GitHub 仓库入口未公开核验，本轮未复跑环境或训练。 <a href="https://arxiv.org/abs/2611.41420">arXiv:2611.41420</a> · <a href="https://huggingface.co/collections/xxyQwQ/suffice">作者检查点集合</a></p>
+<p><strong style="color:#c2410c">仅根据任务终局奖励训练带上下文压缩的 Agent，很难判断失败是因为摘要遗漏了信息，还是后续动作作出了错误决策。训练初期不同轨迹经常得到相同的回报，摘要模型难以在这种反馈下学会有效压缩。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 工具环境加长了轨迹，也扩大了工作上下文</h3>
+<p>单次生成看起来是一组输入和一个回答。在多轮有工具的环境中，模型每次生成的是下一步文本和动作协议，环境执行后把新观察拼回提示，随后模型根据更新过的历史做下一次决定。例如读取一个房间的物品列表、进入另一处、查看目标物，再按同一对象的精确名称调用后续动作。一次任务可以经过许多次调用。最终环境通常只在任务结束时给分，过程里读到的对象、失败原因或用户约束则要靠工作上下文保留。此时即使模型还有可供探索的环境回合，提示词的 token 预算也可能更早耗尽。</p>
+<p>直接增长窗口可以容纳更多历史，但每步的模型前向要重新消耗上下文预算，环境的新观察也可能更长。直接截断最老历史可以交付更多回合，但同时删除了模型还没有显式存入工作状态的事实。若训练把截断视为完成，还会把未能走到的机会混进终局回报，使策略误判某些长方案的价值。以环境交互为例，发现一个物体后常有若干续接动作，前一个动作成功的证据可能出现在提示很早的位置。截断能省 token，却可能把环境状态的事实和上一轮模型的假设同时清掉，续接时再搜索会改变动作路径、发送新的环境调用，甚至超过剩余动作预算。论文在已给定的上下文预算内构造可学习摘要，通过替换早期记录在原任务上继续，而不是终止后另起一个任务。</p>
+<p>本文将任务描述视为全局稳定的输入，将每轮环境返回视为观察，将模型输出的推理文字和环境命令合起来视为动作。工作上下文能包含过去的摘要，一段原始历史也可能是相对于本次压缩的“原始”，早于它的记录已经被压过。这样的递归形态使摘要的重要性随任务推长而累积。第一份摘要若写错目标位置，后续摘要可以继承错误，即便局部文字短而流畅也不代表正确。对工程系统，事件日志与模型可见提示应分开，日志用于复核环境状态和压缩边界，提示里的摘要用于策略选择。这也解释了为什么本文需要把系统提示、任务目标和当前环境观察保留为独立段，不能从摘要里重新生成。</p>
+<p>已有压缩方法有几种不同的信号来源。只保留最近的若干轮时，策略不需要另学写摘要，代价是较老的约束与历史证据可能消失。冻结单独的摘要模型可以保留更有结构的信息，但它不一定知道动作模型会用哪段信息，在策略经过 RL 更新后也不会共同改变。训练同一个策略写摘要和选动作，使它有机会从实践中保留对自身更有帮助的字段。仅把两个行为放到同一条最终奖励下，也会把两个误差来源合并。规则保留、冻结摘要和可联合学习这些选项在论文实验中分别比较，它们对上下文分布、动作长度与训练成本的影响也不一样。</p>
+<h3 id="section-3">1.2 终局奖励中的摘要信用</h3>
+<p>在标准组相对优化中，同一个任务会采样多条完整轨迹，比较终局回报、按组均值和标准差归一化，再给一条轨迹的动作 token 共用相对优势。只要最终成功与失败有差异，模型会倾向强化前者中的动作。摘要加入后，从文本采样的角度它也是一个回复，但它的后果是换掉用于决策的历史状态。一次错误摘要接一连串看似合规的动作可能失败，一次很好的摘要后面调用了错误参数也可能失败。只看最终回报没法区分这两类情况。同组全败意味着没有有效相对结果差异，即使两条摘要保留的约束明显不同，更新也未必能从环境反馈分开。</p>
+<figure><img alt="Figure 1 摘要与环境动作共享终局信号" loading="lazy" src="../assets/images/suffice-context-compaction-rl/1.jpg"/></figure>
+<p>图中的蓝色卡片是环境观察，紫色卡片是模型动作，黄色的摘要替代一段交互；系统指令、任务说明和当前观察在压缩前后仍然在提示中。继续执行一段后，环境给整集任务一个终局奖励。图下的两行展示了这一信号怎样归给不同生成事件。普通动作即使位于摘要后，仍然从任务结果获得优势；摘要除了该优势还可以获得局部压缩信号。这里没有要求环境编写标准摘要，也没有把一个环境动作误当成压缩动作。与外部检索查到的文档不同，摘要是策略自己产生、之后又由自己消费的历史状态，压缩时采取的行为会改变后续策略的条件分布。图里画的是信用分配的切入点，没有给出局部奖励的计算方法，也不说明每条摘要都比规则截断准确。</p>
+<p>论文此后问的是，摘要能否让短期经过同一环境观察的动作继续被模型合理地生成。如果改变历史以后，即使重放原来的真实动作和对应的观察，模型也不认可原动作，那段摘要大概率改变了策略依赖的信息。这个判据比要求摘要解释全部历史更接近部署时的用法，也比直接用摘要后的成功率更便宜。成功率比较需要从压缩点重新进环境、生成新动作，而且把后续模型误差也算进来。相容性比较固定为同一串动作和由这些动作得到的观察，只有前缀上下文不同。一次真实轨迹可以同时完成任务采样和局部监督，不必训练一个额外的环境回报模型。</p>
+<p>这一处理还有一个容易误读的前提。原上下文下的策略本身会犯错，把它当对照只代表当前知识和行为的参照。保留一个错误的计划也可能让短参考片段的相容分变好。反过来，一份鼓励模型修正不必要搜索的更好摘要可能有较低的相容分。论文让终局信号继续评估这种变化，局部目标只补充即时的信息损失。作者又约束摘要长度，防止简单拷贝原始文本获得不变的似然。相容性、长度和任务回报各自的实验对照应该单独判断。</p>
+<p>在推荐或搜索应用里，长轨迹可能混合用户已经澄清的需求、候选访问记录、失败过的操作和未完成筛选。它们的价值取决于未来任务，不能只根据文本出现时间判断。本文机制提供一个可复用的评测角度：在真实记录上固定近期续接动作，检查移除或压缩某段历史造成的行为差，再用真正的完整任务成功约束方向。这样能定位一个摘要是否破坏状态交接，而不需要用摘要的语言质量代理执行结果。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 延迟应用摘要</h3>
+<p>论文先写出在环境中什么算一条轨迹，再把压缩接在该轨迹的工作上下文上。动作可以同时包含自然语言推理和环境命令，观察来自环境执行后返回。摘要轮单独由压缩触发器调用，当前环境观察随后保留原文。式（1）至（4）的两个分支可以一起读。</p>
+<div class="math-display">$$
+\begin{aligned}
+\tau&amp;=(x,s_1,a_1,s_2,\ldots,a_T,R^{\mathrm{outcome}}),\
+a_t&amp;\sim\pi_\theta(\cdot\mid H_t),\quad H_{t+1}=[H_t,a_t,s_{t+1}],\\
+z&amp;\sim\pi_\theta(\cdot\mid[H_t\setminus s_t,P_{\rm compact}]),\quad H'_t=[P_{\rm system},x,z,s_t].
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$x$</span> 为全局任务，<span class="math-inline">$T$</span> 为本集环境动作总数，<span class="math-inline">$s_t$</span> 为第 <span class="math-inline">$t$</span> 个动作前的观察，<span class="math-inline">$a_t$</span> 为随工作上下文 <span class="math-inline">$H_t$</span> 生成的动作，<span class="math-inline">$R^{\mathrm{outcome}}$</span> 为终局奖励。<span class="math-inline">$P_{\rm system}$</span> 和 <span class="math-inline">$P_{\rm compact}$</span> 分别为系统指令与压缩指令，<span class="math-inline">$z$</span> 是将要替换旧交互记录的摘要，<span class="math-inline">$H'_t$</span> 是在该点应用摘要后得到的压缩上下文。符号 <span class="math-inline">$\setminus s_t$</span> 表示摘要输入去掉当前观察，后者会原样放回。<span class="math-inline">$H_t$</span> 可能已经含更早的摘要。在发给环境的动作数量统计里，生成这段摘要不计作一次新的环境动作。</p>
+<figure><img alt="Figure 2 延迟应用和同后缀配对打分" loading="lazy" src="../assets/images/suffice-context-compaction-rl/2.jpg"/></figure>
+<p>左面板分三段。到阈值立即问模型写摘要并持有黄色的 <span class="math-inline">$z$</span>，这时作为动作输入的仍是完整 <span class="math-inline">$H_t$</span>。环境继续顺序执行若干动作，产生真实的观察序列。到参考窗口结束才更换前缀，保留原观察与这段交互，再继续采样。右面板有原始轨迹和虚拟轨迹两列。它们在窗口内复用同一批动作 token 与观察，所以重新计算时可以把压缩前缀代入同一文本，重新取模型评分，而无需在环境重新执行命令。环境给出的观察是下一次动作的因果条件，不参与模型生成概率的分数。图中的短柱表示目标动作 token 在两个上下文下的概率，比较对象相同才能把差异归到所给历史。<strong>右侧虚拟轨迹只用来计算局部奖励，它不会替换环境里的真实动作历史。</strong>左侧续接则确实会影响之后的 rollout，并产生新观察和最终回报。把这两者误认作两条环境采样，会错误地将评分窗口的计算成本按两倍工具调用估计，也失去前缀配对的可解释性。</p>
+<p>式（9）至（11）把这个延迟写成明确的状态合同。</p>
+<div class="math-display">$$
+\begin{aligned}
+\sigma&amp;=(a_t,s_{t+1},a_{t+1},\ldots,a_{t+L-1},s_{t+L}),\\
+a_{t+\ell-1}&amp;\sim\pi_\theta(\cdot\mid[H_t,\sigma_{&lt;\ell}]),\\
+H'_{t+L}&amp;=[H'_t,\sigma]=[P_{\rm system},x,z,s_t,\sigma].
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$L$</span> 是参考动作轮数的上限，<span class="math-inline">$\sigma$</span> 是原上下文下采样的动作与真实观察，<span class="math-inline">$\ell$</span> 表示第几次参考动作，<span class="math-inline">$\sigma_{&lt;\ell}$</span> 是此前已真实完成的窗口前缀。<span class="math-inline">$H'_{t+L}$</span> 是压缩生效后下一次环境动作所见的上下文。标准设定取三轮参考动作，若先到生成预算，实际采样可能少于上限。训练与评估都保留延迟应用摘要的机制，评估不会执行右面板的相容评分。因此部署需要给摘要生成和窗口留空间，即使无需承担额外虚拟前向。原先的触发阈值必须考虑这段区间内工具输出的 token 量，并非只控制摘要 token 即可。</p>
+<h3 id="section-6">2.2 相容分和摘要长度惩罚</h3>
+<p>替换的理想目标是维持后续行为分布，论文用正向 KL 来衡量，从完整上下文下采样，再看同一后缀在两个条件下的似然比。以原始未归一化序列概率构造的式（8）和实际的式（12）应分读。</p>
+<div class="math-display">$$
+D_{\mathrm{KL}}(P_H\|P_{H'})=
+\mathbb{E}_{\tau_{&gt;t}\sim P_H}
+\left[\log \frac{P_H(\tau_{&gt;t})}{P_{H'}(\tau_{&gt;t})}\right].
+$$
+</div>
+<p>符号解释：<span class="math-inline">$P_H$</span> 和 <span class="math-inline">$P_{H'}$</span> 是从压缩点起由完整和压缩上下文诱导的后续轨迹分布，<span class="math-inline">$\tau_{&gt;t}$</span> 为其后缀。理论比较须在相同已实现的环境路径上成立。给定动作、观察和当前环境状态后，两个上下文下该已实现路径的环境项一致，可在似然比中抵消；因此能用政策动作的概率来计算。在附录证明的未归一化局部窗口中，从 <span class="math-inline">$P_H$</span> 一次采样得到的是局部 KL 的一条随机估计，它在期望上成立，但个体分数有方差。窗口之外是否仍有策略差异，这个局部截取不会直接测到。</p>
+<div class="math-display">$$
+R_z^{\mathrm{suffice}}=
+\ell_\theta(\sigma\mid H'_t)-\ell_\theta(\sigma\mid H_t),\qquad
+\ell_\theta(\sigma\mid c)=
+\frac1L\sum_{\ell=1}^L\frac1{|a_{t+\ell-1}|}
+\sum_{k=1}^{|a_{t+\ell-1}|}
+\log\pi_\theta(a_{t+\ell-1,k}\mid[c,\sigma_{&lt;\ell}],a_{t+\ell-1,&lt;k}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$R_z^{\mathrm{suffice}}$</span> 是给摘要的相容分，<span class="math-inline">$c$</span> 表示两种条件上下文之一，<span class="math-inline">$|a_{t+\ell-1}|$</span> 是当前动作 token 数，<span class="math-inline">$k$</span> 为因果打分位置。这里使用作者式（13）的动作内部均值及窗口均值，减少冗长动作把分数绝对值抬高的情况，实际得到的是<strong>长度归一化的相容性代理</strong>。不能将归一化分数直接作为未归一化整轨迹 KL 的无偏量。对某条参考动作，压缩后更易被生成也可能产生正分，阅读结果时不要把每个样本解释为必然不大于零。原条件分数可由真实 rollout 的动作概率取得，压缩条件用因果前向重新评分。单动作窗口不需要等很多步，但通常只观察到离压缩点最近的决策。增加窗口延长实际可见范围，可能使等候阶段的原始上下文提前耗尽。</p>
+<div class="math-display">$$
+R_z^{\mathrm{budget}}=-\operatorname{clip}
+\left(\frac{|z|-B_{\rm threshold}}{B_{\rm boundary}-B_{\rm threshold}},0,1\right).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$|z|$</span> 是摘要 token 数，<span class="math-inline">$B_{\rm threshold}$</span> 是不额外惩罚的门槛，<span class="math-inline">$B_{\rm boundary}$</span> 是惩罚到达饱和的边界。标准训练取 512、1024。只拟合后缀容易鼓励逐字保留原上下文，此项把超出预算的摘要分数压低。它是一个分段软奖励，超过边界后无法通过该函数再区分两条特别长的摘要。硬上下文预算、生成策略和训练时的长度奖励共同限制可达到的轨迹范围。实际有效节省还包含重建提示时原样保留的观察和参考后缀，因此摘要自身的长度不能代表系统里全部压缩开销。</p>
+<h3 id="section-7">2.3 组内摘要优势与策略目标</h3>
+<p>同一任务采样组里可有多条摘要，也可有全无摘要的轨迹。文章先按任务组对终局回报标准化；窗口后缀打分和长度奖再分别在该组收集到的全部摘要上标准化。局部分数有离群值时，裁剪相容优势以控制更新幅度。记 <span class="math-inline">$\operatorname{Z}_S$</span> 为以集合 <span class="math-inline">$S$</span> 的均值和标准差做标准化，式（15）和式（16）可写作：</p>
+<div class="math-display">$$
+\begin{aligned}
+A_i^{\mathrm{outcome}}&amp;=\operatorname{Z}_{\{R_j^{\rm outcome}\}_{j=1}^N}
+(R_i^{\mathrm{outcome}}),\\
+A_z^{\mathrm{suffice}}&amp;=
+\operatorname{clip}(\operatorname{Z}_{\{R_{z'}^{\rm suffice}:z'\in Z\}}(R_z^{\rm suffice}),-\kappa,\kappa),\\
+A_z^{\mathrm{budget}}&amp;=\operatorname{Z}_{\{R_{z'}^{\rm budget}:z'\in Z\}}(R_z^{\rm budget}),\\
+A_z^{\mathrm{summary}}&amp;=A_i^{\mathrm{outcome}}+
+\lambda_{\rm suffice} A_z^{\mathrm{suffice}}+
+\lambda_{\rm budget} A_z^{\mathrm{budget}}.
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$N$</span> 为同任务轨迹数，<span class="math-inline">$i$</span> 指摘要所属轨迹，<span class="math-inline">$Z$</span> 为整组的摘要集合，<span class="math-inline">$\kappa$</span> 为相容优势裁剪界。<span class="math-inline">$\lambda_{\rm suffice}$</span> 和 <span class="math-inline">$\lambda_{\rm budget}$</span> 默认都是一，<span class="math-inline">$\kappa=3$</span>。普通动作使用 <span class="math-inline">$A_i^{\mathrm{outcome}}$</span>，摘要使用 <span class="math-inline">$A_z^{\mathrm{summary}}$</span>。即便终局结果一致，只要组里摘要的长度或兼容性存在差别，就有可能提供任务内监督。同一组没有压缩事件则没有局部更新目标，摘要测量口径还取决于该任务和当前策略的触发频率。若复刻优化器，组内标准差为零和摘要样本极少时的稳定处理需显式核对，不可由理论描述反推仓库细节。</p>
+<div class="math-display">$$
+J_{\rm SuffiCE}(\theta)=\mathbb E_{x\sim\mathcal D,\ G\sim\pi_\theta(\cdot\mid x)}
+\left[\frac1N\sum_{i=1}^N
+\frac{\sum_{j=1}^{|G_i|}\mathcal L(G_{i,j},A_{i,j};\theta)}
+{\sum_{j=1}^{|G_i|}|G_{i,j}|}\right].
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal D$</span> 为训练任务分布，<span class="math-inline">$G$</span> 为采样组，<span class="math-inline">$G_{i,j}$</span> 是第 <span class="math-inline">$i$</span> 条轨迹的第 <span class="math-inline">$j$</span> 个响应，<span class="math-inline">$|G_{i,j}|$</span> 为该响应的生成 token 数；<span class="math-inline">$\mathcal L$</span> 为式（6）的裁剪替代目标，对当前与采样策略的 token 概率比累加；<span class="math-inline">$A_{i,j}$</span> 按响应类型取终局优势或加了局部项的摘要优势。公式先按一条轨迹的生成 token 数归一，再对轨迹平均。长摘要会改变一条轨迹里摘要 token 所占的比率，长度奖会影响后续模型收到的梯度组成。论文没有额外使用策略 KL 惩罚，前述关于后缀分布的 KL 是构造摘要奖励的理论依据。实现上应把旧策略分数和压缩条件重放分数与对应版本绑定，让相容差随输入变化而不是被两次模型版本漂移污染。</p>
+<h2 id="section-8">3. 实验结果</h2>
+<h3 id="section-9">3.1 环境、骨干与评估口径</h3>
+<p>作者通过 AgentGym 运行三类交互环境。ALFWorld 是具身任务的文本模拟，面向移动目标物、查看、清洁、加热、冷却等任务，以是否完成任务为成功指标；WebShop 从模拟商店搜索、阅读和比较商品，报告商品满足要求的任务分以及是否成功达成全部要求；SciWorld 是文本虚拟实验室，围绕测量、寻找、实验条件、物质混合与生命周期问题完成规定动作，使用持续累计的环境分数。主表汇报的是持出集合三个随机种子的均值与标准差，不宜把同一行里的三个任务定义混成一个总体成功率。</p>
+<p>训练骨干为 Qwen3-4B 和 Qwen2.5-7B-Instruct，每个实验在一台八张 H100 上进行。论文使用 verl 训练设施和 rLLM 交互管理，统一训练一百五十步，任务批量十六，GRPO 类同一任务采八条轨迹。作者用 PPO 与 GRPO 各做有压缩和无压缩基线，前者近似复现现有压缩联合训练思路，后者到上下文限制时截断；未训练模型也按同名压缩设置分组。这些对照强调训练方法与可用历史预算的交互，同样一百五十步也并非看到同样多动作。实验没有报告把三种方法对齐到同样的训练墙钟才比较最终成功率。评估有独立上下文与步数预算，环境超参不同，报告总体改善时应先按同模型同环境逐列读。</p>
+<h3 id="section-10">3.2 环境主结果</h3>
+<figure><img alt="Table 1 ALFWorld 和 WebShop 的两骨干持出结果" loading="lazy" src="../assets/images/suffice-context-compaction-rl/3.jpg"/></figure>
+<p>表 1 左侧是 ALFWorld 六类子任务及总体成功率，右侧给出 WebShop 任务分和成功率两列。四十亿参数模型中，SuffiCE 整体 ALFWorld 成功率 87.6%，有压缩 GRPO 为 81.0%，无压缩 PPO 为 80.2%，但 Look 子任务从无压缩 PPO 的 94.9% 到 74.4%。Clean 从有压缩 GRPO 的 66.7% 到 91.4%，Cool 从 68.0% 到 84.0%。这组对子项有增有减，能验证总体成绩与任务类型有关。WebShop 四十亿骨干中，普通 GRPO 直接加压缩后成功率 71.3% 变成 63.1%，任务分也由 82.9 到 77.1。SuffiCE 报任务分 84.4、成功率 74.0%。由此可见，有更多交互空间可以帮助探索，策略生成的信息交接质量仍会直接影响购物决策。两者同时改善才找到较稳的组合。</p>
+<p>七十亿骨干有自己的参照。ALFWorld 的有压缩 GRPO 为 94.3%，有压缩 PPO 为 95.7%，SuffiCE 为 97.1%。WebShop 有压缩 PPO 的任务分 84.8、成功率 78.8%，有压缩 GRPO 对应 86.4 和 76.8%，SuffiCE 对应 89.0 和 79.3%。该设置不同评价指标的基线名次可以互换，若只强调相对带压缩 GRPO 的成功率提升，会漏掉更强的有压缩 PPO 对照。作者主表的任务分以百分制显示，不能把 89.0 与 79.3 当成两条对同一个成功率的观测。三种子的标准差有助于阅读稳定性，论文未在该表提供逐个测试任务是否配对和统计推断的区间。</p>
+<figure><img alt="Table 2 SciWorld 子任务和总分" loading="lazy" src="../assets/images/suffice-context-compaction-rl/4.jpg"/></figure>
+<p>表 2 使用同样的两个骨干块。SciWorld 按任务衡量环境分数，右侧 All 是文中的全任务指标。四十亿模型上，无压缩 GRPO 为 65.5，有压缩 GRPO 为 72.8，有压缩 PPO 为 75.8，SuffiCE 为 79.6。Find 和 Test-Cond 分别达 91.3 和 80.4，Chem-Mix 只有 32.9，低于有压缩 PPO 的 39.6。七十亿模型表中 SuffiCE 总分为 85.1，有压缩 GRPO 81.5，然而 Chem-Mix 的 43.9 明显低于有压缩 PPO 的 72.3，Lifespan 为 84.4、无压缩 PPO 可到 100.0。这些负例对技术迁移尤其重要。实验结果支持提高该环境总体表现，而后续训练如果专门服务于顺序敏感的混合任务，应继续拆出掉分步骤并查相容奖励作用的位置，不能只沿用默认权重。</p>
+<p>综合两个主表，同类方法是否值得压缩受骨干和任务交互形态影响。少数环境里全量提示已经足以短路径完成任务，延迟压缩的收益主要集中在可能撞到边界的轨迹；另一些环境中，模型能够多试几步却因为摘要变短丢掉关键依据。若计划复现，先把触发时刻、实际摘要生效时刻、各轮是否用了原摘要、总回合与终止原因放到同一行日志，才能进一步判断总体差值发生在压缩能力、搜索效率还是环节间的交接。对主表已接近满分的子项，可以直接配对观察失误案例和后续决策中的实体用法，避免由近顶格总体分掩盖模型行为变化。</p>
+<h3 id="section-11">3.3 摘要策略和局部奖励消融</h3>
+<figure><img alt="Table 3 规则保留、冻结摘要和联合学习" loading="lazy" src="../assets/images/suffice-context-compaction-rl/5.jpg"/></figure>
+<p>表 3 固定为七十亿骨干的 SciWorld。规则组中不压缩 74.9，只保留末轮 81.2，保留最近三轮 80.7。三轮比一轮替代更多 token，分别约 449.4 与 157.8，却未获得更高分。冻结摘要 75.6，平均轨迹达 25.9 步，长于共同训练的 SuffiCE 22.2 步，但成绩更低。终局奖励下的自摘要是 81.5，平均摘要 60.1 token；SuffiCE 为 85.1，摘要 157.1，与只保留最后一轮的规模接近。后两种方法都可学习，SuffiCE 没有把摘要缩成最短，反而会保留较多对未来任务有作用的内容。表中的摘要长度、压缩次数和任务步骤应作为不同观测项。任务早结束时，本来就可能没有压缩。压缩后的资源变多也可能鼓励使用更多动作，单个均值无法告诉哪一种决策减少了代价。</p>
+<figure><img alt="Table 6 后缀窗和局部奖励的消融" loading="lazy" src="../assets/images/suffice-context-compaction-rl/8.jpg"/></figure>
+<p>表 6 对后缀窗长度和两个局部项进行干预。标准窗口三步时分数 85.1。只看一步变成 80.6，摘要长度 158.6 和标准设置 157.1 很接近，降幅不能仅由摘要更短解释。五步为 84.2，触发应用的平均次数由 0.5 降为 0.3，作者报告有些样本在真实参考窗口内提前达到长度预算。将相容分权重置零为 80.7，摘要约 101.9 token，低于标准方案而接近带压缩的终局训练。将预算权重置零，摘要均值约 329.2 token，压缩平均次数增至 1.3，动作平均增至 32.4，分数降到 80.1。这个反例为保留长度奖励提供较强依据：去掉奖励以后策略保留更多文字，有限窗口反而更容易被占满。长度阈值、生成预算与环境步数可能形成反馈，当前最佳窗长仅是该配置的结果，跨域需要匹配工具返回长度再查。</p>
+<p>这些干预也展示为什么不能只用“是否打开 compaction”的开关定义实验。给定相同骨干，留最近三轮在文中消耗更多替代 token，但其内容是固定的原文窗口，与靠策略提取当前待办描述存在差别。冻结摘要可以进一步隔离写作适应性，它获得较长回合但成绩没有跟上。相容奖励与答案正确率各自约束学习的一部分，论文没有将离线偏好、精确词面保留、后缀似然和最终分数硬合成一个指标。对可访问模型检查点，先通过同任务、同预算测试生成的摘要再比较成功率，可以避免用动作长度或尝试次数冒充能力提升。</p>
+<h3 id="section-12">3.4 学到的摘要会保留什么</h3>
+<figure><img alt="Figure 3 三类摘要的投影" loading="lazy" src="../assets/images/suffice-context-compaction-rl/6.jpg"/></figure>
+<p>图 3 用 all-MiniLM-L6-v2 将七十亿模型在 SciWorld 上随机取得的摘要编码，再在第二和第三主成分上绘点。作者说明第一主成分主要分开任务类别，所以图中不以第一主成分为横轴。从图中可见，无相容分的紫色点与未训练模型的蓝点较多重合，SuffiCE 的黄色摘要簇整体分离。这为局部奖励改变摘要产物的可见行为提供了支持。但坐标是句向量的投影，远离另两类并不说明每个关键事实都保留，也无法检验摘要究竟更结构化、包含更多精确对象名还是仅仅变长。任务类别和概要格式可能同时影响嵌入。更稳的解读是结合后面按原始历史取词面的诊断和真实环境评分，也要纳入模型省掉的步骤和环境命令是否调用成功。若共同训练只改变了段落格式，用同一格式重排文字后重算投影即可检验这种混淆。</p>
+<figure><img alt="Table 7 依压缩次数分组的上下文和任务值" loading="lazy" src="../assets/images/suffice-context-compaction-rl/11.jpg"/></figure>
+<p>表 7 给六个骨干与环境块的跨种子统计，左半观察摘要数和上下文，右半按压缩零次、一次和至少两次分桶，分别给分桶占比与桶内任务指标。以七十亿 SciWorld 为例，有压缩 GRPO 平均 0.8 次、60 token 摘要，SuffiCE 为 0.5 次、157 token；零次的样本份额 40.2% 变为 64.2%，至少两次的份额 15.8% 变为 17.1%。在至少两次的桶中，任务分从约 62.4 到 70.6。零次也从 86.3 到 88.1。这种按行为后验分组不能直接还原同一任务在两种条件的反事实，模型更快走完一部分容易任务就会改变压缩分桶的成员。跨环境也有反例，七十亿 WebShop 的 SuffiCE 平均应用约一次，带压缩 GRPO 为 0.7 次；零次的占比为 8.0% 对 46.5%。因此“更少压缩”不能推广到每个环境、检查点和尺度。对上线流量应给同意图任务的匹配对照，按触发前已经累积的长度定义层，减少受方法本身选择路径的影响。</p>
+<figure><img alt="Table 8 历史和未来 n-gram 的词面召回" loading="lazy" src="../assets/images/suffice-context-compaction-rl/12.jpg"/></figure>
+<p>表 8 把两种词面保留区分开。History 的分母是被替代历史的 n-gram；Future 只保留其后行动中再次出现的那些 n-gram 作为分母。三元词组的历史召回是未训练 2.6、带压缩 GRPO 2.2、SuffiCE 6.0。未来三元词组对应 28.6、8.8、76.9，显示策略学习后保留了较多后来又用到的具体措辞。未来一元召回中 SuffiCE 的 64.7 略低于未训练模型的 67.0，也说明优势集中于特定长度和集合，不能概括成所有召回均最高。该诊断是模型执行后回看，未来分母受模型活动本身影响，对等义改写和事实错误也没有直接评分。作者的附表是在训练单步附近抽取少量邻近轨迹做时间分解，不能替代三随机种子汇总。生产场景若关心对象指代、目标位置和禁止事项，更应该显式记录结构化键和其最后一次修改步骤。</p>
+<figure><img alt="Figure 13 SciWorld 中豌豆苗与厨房绿箱的摘要案例" loading="lazy" src="../assets/images/suffice-context-compaction-rl/13.jpg"/></figure>
+<p>图 13 用橙色环境和蓝色 Agent 卡片按时间展示一集任务。原任务要求先聚焦一个生物，再把它移到厨房绿箱。早期观察看到了绿箱和位置，后续在温室看到了带紫色花的豌豆苗。模型用环境认可的参数聚焦、捡取并取得库存状态，第 24 步触发摘要。底部的摘要卡分任务、历史、风险、进度和计划，保留已聚焦已捡取、目标为厨房绿箱、下一步要回厨房等信息，删去了部分导航描述。这适合说明状态交接比逐句复述重要。图中也保留了压缩指令卡作为软件中的原文对象，提示会在保留记录与生成摘要之间明确约束剩余上下文。该图没有展示此例应用摘要后实际执行的全部动作，也没有给出同任务下基线失败的配对案例。它展示文字总结如何保留关键对象和目的地，不能据此推断工具事务一定正确完成。</p>
+<h3 id="section-13">3.5 每步训练时钟与有效上下文</h3>
+<figure><img alt="Figure 4 启用压缩后采样和训练墙钟变化" loading="lazy" src="../assets/images/suffice-context-compaction-rl/7.jpg"/></figure>
+<p>图 4 横轴对比无压缩 GRPO、有压缩 GRPO 和 SuffiCE，纵轴是每步墙钟，柱子拆成 rollout 与训练。无压缩方案约 132.4 秒，带压缩为 343.8 秒，SuffiCE 为 363.4 秒。相对同有压缩基线，完整每步约增加 19.6 秒，即约 5.7%。SuffiCE 的训练部分由 112.8 到 152.9 秒，rollout 部分却从 231.0 到 210.5 秒。对照的解释必须保留这两个同时变化的分量。把 5.7% 直接说成相容分一次前向的开销，忽略了策略改变后的动作与训练 token。把无压缩 132.4 当等价基准算相对加速也会错过更长可探索轨迹的代价。如果部署需要按固定 GPU 小时预算决定方案，应该额外量等时间下各模型走过的任务、训练步数、提取摘要次数与达到的持出集分数。</p>
+<figure><img alt="Figure 8 训练时钟细化到四个阶段" loading="lazy" src="../assets/images/suffice-context-compaction-rl/9.jpg"/></figure>
+<p>图 8 将有压缩基线与 SuffiCE 的阶段计时拆成四组。相容性 Scoring 栏从 0 到 0.05 秒，这部分是共享日志概率计算后做的分数组合，而压缩条件虚拟轨迹也进入更长的 log-prob 工作，后者由 24.8 到 36.7 秒。参数更新由 87.8 到 116.1 秒，作者将其与更长的训练 token 归因联系起来。三列数值四舍五入，和总表分量不能逐位相加解释。判断能否在其他训练平台复用时，应细分行为策略取 log-prob、虚拟条件重放、合并样本、优化 backward 和环境等待。评分算术自身接近零不意味着虚拟轨迹没有引入算力开销。如果两个条件落在不同策略快照上，即使相容评分算得很快，分数也会混入参数漂移，影响训练可比性。</p>
+<figure><img alt="Figure 9 代表性任务的逐轮工作上下文" loading="lazy" src="../assets/images/suffice-context-compaction-rl/10.jpg"/></figure>
+<p>图 9 横轴为交互轮数，纵轴是当前实际可见上下文 token。蓝线无压缩在约十九轮、五点五千 token 附近结束实线，后面的平段是截断后的画法。绿色带压缩基线遇到两次明显下降，黄色 SuffiCE 先多走几轮，再将上下文降到约二千 token，并在后续轮一直增长。下降前后 token 都是当前工作上下文长度，不是累计生成过的 token。图中的具体回合和阈值来自代表性案例，不能将黄色轨迹较少下降当作所有任务平均都更少触发。其机制符合系统过程：保留参考窗会在下降前多消费一些空间，也使下降后长度通常高于只留短摘要的路径。若工具返回极长内容，参考窗尚未采满便可能耗尽预算；该问题要同时查看最大上下文、触发后超限率与真实动作完成。将推理成本按压缩后均值估算会漏掉这段峰值。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 本文最实用的实验结论</h3>
+<p>SuffiCE 把一处摘要状态转换变成可配对检测的对象。原上下文中的真实轨迹可以兼任参考，虚拟的压缩条件重放只比分，不需要把模拟环境回滚一遍。训练还将相容分、摘要 token 奖励和终局收益分别归到响应类型。表 3 和表 6 所支持的是局部奖励在有策略摘要的具体设置上有益，规则保留依然是强对照。三类环境中总体分数的顺序较稳定，同时主表保留了子域回退。对已拥有长任务回放日志的搜索和商品 Agent，可以先实现冻结策略下的只读配对打分和继续执行验证，再决定是否值得投入一套带压缩的端到端 RL。</p>
+<h3 id="section-16">4.2 局限</h3>
+<ul>
+<li>单个参考后缀只有一条行为实现，方差和策略偏差无法忽略。窗口内未发生的后续路径就算在真实环境能纠错，局部奖励也未必鼓励它。未归一化局部对数似然比的数学结论不直接适用于每动作再平均后的训练代理。</li>
+<li>窗口必须在原上下文尚有余量时生成。工具返回长度变化大、接近终止或遇到外部超时，都会让实际窗口短于设计值。短窗口导致摘要没看到远期依赖，较长窗口则可能提前顶掉上下文预算，表 6 的五步与一步都低于三步说明了该折中。</li>
+<li>摘要仍可能编造历史，丢失不在短窗中复用的约束，或者保留策略原来依赖的错误路线。后验词面召回和三类投影分簇提供行为线索，无法替代对环境事务、约束遵循和状态真实性的精确检查。</li>
+<li>测试覆盖两种骨干与三个模拟环境，按 seed 给均值及标准差，没有验证真实工具任务的扰动、长期并发和极端输入。论文的 5.7% 是七十亿模型 SciWorld 每步墙钟结果，环境更慢或虚拟前向重复更多时，组件占比会改变。图 9 的上下文曲线只是一条代表性轨迹。</li>
+<li>公开检查点可用性与训练实现可复现性不同。本轮核验到作者的模型集合，未能确认仓库公开可读，也未运行作者环境或复算训练曲线。正式重实现需要核对轨迹边界、虚拟 replay 的概率来源与优势标准化稳定项。</li>
+</ul>
+<h3 id="section-17">4.3 后续优先验证</h3>
+<p>先用持出任务建立一个严格对照。保留一次真实窗口和对应观察，把前缀替换成规则截断、模型原始摘要、结构化状态三种形式，锁定同一版本动作模型。记录给定参考动作的概率、工具执行错误、是否保留实体标识、全任务返回，以及失败第一次出现在哪一轮。原策略明显走错的样本单列，避免高相容分被读成更正确。</p>
+<p>再比较参考窗和预算的交互。以可用 token 动态决定窗口长度，加入提前终止、单轮工具大输出和短窗口重复采样；同时统计计划窗、有效窗、摘要和保留原文的实际 token、发生真正压缩的比例及运行峰值。对等任务、等模型部署验证最长侧开销，训练再分别按等步数、等生成 token 和等 GPU 小时比较。此时才可能判定局部信用是真的更高效，还是只是从环境侧移到了训练侧。</p>
+<p>最后用两种正确续接路线与一条带陷阱的路线测试鲁棒性，把用户约束、环境引用和已经成功的工具操作放进结构化状态作为对照。摘要若无法保存某个安全约束，就让另一个显式字段负责它的跨轮生命周期。重要的衡量是任务切换模型或工具后还能否按正确状态行动，以及摘要给出的高相容分能否预测真实成功。结合持出数据按压缩前的难度分层，可把分桶的后验选择影响控制住。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

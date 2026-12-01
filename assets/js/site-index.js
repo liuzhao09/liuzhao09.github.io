@@ -1,5 +1,12 @@
 (() => {
   const noteDates = Object.freeze({
+    "./papers/omniprerank-progressive-computation-reuse.html": "2026-12-02",
+    "./papers/cc-rankmixer-view-centered-training.html": "2026-12-02",
+    "./papers/lamp-multi-intent-parallel-decoding.html": "2026-12-02",
+    "./papers/suffice-context-compaction-rl.html": "2026-12-02",
+    "./papers/kvseal-lossless-resident-kv-cache.html": "2026-12-02",
+    "./papers/js2-joint-agent-scheduling-speculation.html": "2026-12-02",
+
     "./papers/mt-star-meituan-local-life.html": "2026-12-01",
     "./papers/duoformer-parallel-task-modeling.html": "2026-12-01",
     "./papers/hpd-hierarchy-preserving-diffusion-recommendation.html": "2026-12-01",

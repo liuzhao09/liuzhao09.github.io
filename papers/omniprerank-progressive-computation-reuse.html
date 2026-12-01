@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>OmniPreRank：让广告预排在竞价过滤之后继续计算 | liuzhao09</title>
+<meta content="在同一预排模型内先浅层全量评分，再对竞价过滤后的入围对象继续共享骨干运算。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / omniprerank-progressive-computation-reuse</p><h1 class="paper-title">OmniPreRank：让广告预排在竞价过滤之后继续计算</h1><p class="paper-dek">在同一预排模型内先浅层全量评分，再对竞价过滤后的入围对象继续共享骨干运算。</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">广告预排</span><span class="tag">计算复用</span><span class="tag">2026-12-02</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>阿里巴巴</dd></div><div><dt>记录日期</dt><dd>2026-12-02</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 业务过滤两侧的计算重复</a>
+<a class="toc-l2" href="#section-3">1.2 学习的对象与评价的边界</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 统一多任务 Transformer</a>
+<a class="toc-l2" href="#section-6">2.2 双深度预测头和联合训练</a>
+<a class="toc-l2" href="#section-7">2.3 两轮过滤、续算和成本</a>
+<a class="toc-l2" href="#section-8">2.4 上线执行、竞价和显存状态</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 样本与目标一致性</a>
+<a class="toc-l2" href="#section-11">3.2 候选保留与预算扫描</a>
+<a class="toc-l2" href="#section-12">3.3 端到端负载与机队成本</a>
+<a class="toc-l2" href="#section-13">3.4 分流在线实验</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 对预排继续算的判断</a>
+<a class="toc-l2" href="#section-16">4.2 证据边界和接下来需要验证的点</a></nav><article class="article markdown-body"><h1>OmniPreRank：让广告预排在竞价过滤之后继续计算</h1>
+<p>Zhi Kou、Zhangming Chan 等来自阿里巴巴淘天集团，两位作者共同贡献。论文研究工业广告预排，展示如何用一套多任务 Transformer 同时提供排序与价值预测，并让过完第一轮竞价的候选携带完整中间状态进入第二轮。首版提交于北京时间 2026 年 11 月 30 日，见 12 月 1 日美东公告。本轮核验了公开论文，未见可单独核验的本文代码。<a href="https://arxiv.org/abs/2611.40289">arXiv:2611.40289</a></p>
+<p><strong style="color:#c2410c">工业广告系统把预测、出价、过滤和业务规则连接在每一次排序决策上，整体替换级联需要改动许多环节。预排又必须覆盖每次请求的数万候选，任何增加到单候选上的模型计算都会乘上候选规模。如何让筛过的候选继续得到更深的预测，同时沿用上一轮的计算？</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 业务过滤两侧的计算重复</h3>
+<p>论文的起点是广告级联中的预排边界。一次请求会收到召回所给的至多一万六千条广告。候选带有广告或物品属性，许多输入又随候选变化，例如按广告主题从用户长期行为中召回的一段交互历史。用户画像、最近浏览等信号可在同一用户请求内共享，但与候选绑定的检索结果、广告属性和交互表示会随候选而变化。业务引擎把请求拆成多个包，并发给预测服务。各包的分数和出价汇总之后，引擎才有完整候选视图，可以应用预算与业务规则并选择送入精排的对象。生产基线只做一轮预排，最后约四百条进入下游。在这样一个系统里，模型的输出既供竞价使用，也参与预算截断，调整模型的输出时必须明确哪些值要在截断之前可得。</p>
+<p>排序信号预测和交易价值预测原来由不同模型负责。两边都要读特征并准备候选输入，排序模型给出学习排序分，价值模型给出点击后购买概率和购买条件下的金额，乘起来作为点击条件下的交易价值。竞价策略还需要广告主、候选和请求的参数，决定本次候选实际获得的报价。最终的 ECPM 用排序信号乘报价。于是更换排序骨干会影响 ECPM 的排序分部分，重新估计价值又会改变同一个分数的出价部分。二者同时出现在线流量结算之前，仍需保障出价策略接口和精排入围数量。原来的分包也不能自行定下全局名额，某个包内靠前的候选可能在跨包汇总后被淘汰。</p>
+<p>这给提高建模深度带来直接的预算约束。一次性加深单轮预排意味着最大规模的候选都用更昂贵的模型。如果先选一批保留，再对这批候选读特征、重新查 embedding、重新构建行为 token，能够节省被淘汰部分的深层计算，入围部分的前处理和浅层运算仍需再付一次。对本论文的 EST 骨干，前面几层所看到的行为序列通常更长，重复一次前缀的代价也不等于重复了相同数量的后层。要把节省变成线上指标，第二轮需要沿用候选侧的表示，还要跨过一个归业务引擎控制的过滤边界。</p>
+<figure><img alt="Figure 1：过滤两侧的共享范围" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/1.jpg"/></figure>
+<p>从上到下，Figure 1 用上色的窄条表示用户侧，可按请求或包共享，用下面的宽条表示候选侧，要逐候选计算。图中斜线块代表从头计算，竖线代表过滤。第一条是阶段独立模型，竖线后两条都重算。第二条只把用户侧送过过滤线，候选侧仍在精排模型重新构造。第三条把局部边界收进预排，在浅层到深层之间同时带过用户侧和入围候选侧表示，右边真正的精排模型仍按既有方式重新处理。第四条把同一种续算再向精排延伸，使用虚线标出论文讨论的后续方向。最容易读错的是第三、第四条的区别。原型部署验证的是预排内部的一个过滤点，将它扩展到真正的精排需要重新确定新增特征、目标与候选状态接口。第三条里的两段预排用同一模型，因此复用的是同一张计算图中幸存候选的隐状态。若沿用第二条那样只保存用户画像或公共历史，按目标广告条件化的序列和已发生的目标交叉仍然丢失。</p>
+<p>可以把一轮后的候选真正看成一个带着状态的子集。每条入围对象不仅有一个首轮 ECPM，还对应原包中的行索引、产生状态的 GPU、同一请求的出价参数和第一个层边界上的完整 token。如果第二轮用另一套不兼容的特征定义，或者同包候选在前向中彼此注意，那么只搬运子集未必能恢复原来对全候选做完整计算的输出。这里的抽象要求两件事同时成立，一是前缀到后缀的表示有明确的组合关系，二是每个候选从首轮到次轮仍能被准确定位。论文花较多篇幅讲引擎、预测与出价的部署，正是因为业务决策发生在模型外，状态需要存活到下一次调用。</p>
+<h3 id="section-3">1.2 学习的对象与评价的边界</h3>
+<p>论文把问题拆成三个可观察的环节。第一是学到与精排更一致的候选顺序，以及能供竞价使用的价值预测。它沿用已上线工作所采用的蒸馏思路，训练阶段可以拿到精排 ECPM 次序和精排价值教师。排序教师给的是候选之间谁排在前面，价值教师给的是变换后需要拟合的单候选软值。将 gAUC 的正样本理解成精排胜者，才能正确解释后面出现的几个百分点。把它当点击标签 AUC，会改变实验问题。因为训练日志已有精排入口过滤，样本更接近被前置阶段选中的集合。完全不同的长尾广告、受规则约束保量的候选以及某些新用户样本是否在同一水平，还需要回放或分层线上数据。</p>
+<p>第二是确认第一次淘汰不会大规模删掉高价值对象。深层预测只能应用于首轮保留下来的广告，算法无法补回被淘汰对象。在离线阶段作者对全候选分别跑两个深度，于是能比较浅层保留集与全池深层前四百，也能比较完整两轮输出与实际精排前十。前者检验浅层代理相对深层模型的覆盖，后者检验最终送精排集合与线上教师胜者的一致性。一个方法可能在第一类指标上接近饱和，却在第二类指标上仍受最终预算拖累，因此需要单独扫两段预算。</p>
+<p>第三是系统增量值不值额外调用。两轮会增加一次竞价和请求调度，还会消耗缓存带宽和显存。在首轮时最终保留名单未知，写入量跟首轮候选规模而非次轮规模走。论文因此同时报告离线负载、每包吞吐、尾延迟和另一组线上业务指标，且给了同一检查点下重算与续算的对比。若只看计算图 FLOPs，无法判断省掉前处理后，额外的缓存写入、跨服务数据传输或跨包等待是否会支配时延。另一方面，作者在线比较的方案还把竞价移到同机房 GPU 并调整了预测和竞价之间的直连，线上收益对应这一完整链路。这样的实验组合让读者有机会把算法、服务改造以及最终商业回报分开读。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 统一多任务 Transformer</h3>
+<p>骨干采用 EST。输入分为非行为 token 和行为 token，前者包含用户、广告和上下文等分组，后者包含与具体候选无关的用户序列，也包含用通用搜索单元从长期行为里按候选检索出来的序列。所有 token 映射到相同隐藏宽度。模型的一层让非行为 token 去读行为序列，查询和输出投影按非行为位置独立，键和值的参数在同一行为序列内共享，不同序列有各自参数。下式沿用原文单头写法，生产用两个注意力头。</p>
+<div class="math-display">$$
+\begin{aligned}
+Q_N&amp;=\phi(N,W_Q),\qquad K_B=BW_K,\qquad V_B=BW_V,\\
+\operatorname{LCA}(N,B)
+&amp;=\phi\!\left(\operatorname{Softmax}\!\left(\frac{Q_NK_B^\top}{\sqrt d}\right)V_B,W_O\right).
+\end{aligned}
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$N$</span> 和 <span class="math-inline">$B$</span> 分别是非行为 token 矩阵和行为 token 矩阵，<span class="math-inline">$Q_N$</span> 是逐非行为位投影后的查询，<span class="math-inline">$K_B$</span> 和 <span class="math-inline">$V_B$</span> 是行为键和值，<span class="math-inline">$d$</span> 是单头示意中的向量维度。算子 <span class="math-inline">$\phi$</span> 把某个非行为位置用它自己的矩阵投影，<span class="math-inline">$W_K$</span>、<span class="math-inline">$W_V$</span> 在同一行为序列内共享。注意力的主项按非行为位数乘行为位数增长，保持候选维独立还能在包内共享用户序列的键值投影。各个候选自己的检索历史仍会单独计算。注意力之后，非行为 token 走按位置的前馈网络。行为 token 按原序做截断，再用该序列共享的前馈网络更新。原文还有前归一化和残差连接，示意图把它们省略以突出两条路径。</p>
+<figure><img alt="Figure 2：骨干的双轮结构与轻量交叉注意力" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/2.jpg"/></figure>
+<p>Figure 2 左半从底部读起。行为 tokenizer 与非行为 tokenizer 组成输入，候选先过第一段浅层，停在中间虚线上的完整状态。右侧支路在这个深度把非行为 token 展平，把行为 token 平均成图中深色的一格，由两个类型的头产生排序信号和交易价值。交易价值进入竞价模块，排序信号绕过竞价，在引擎端参与候选选择。此处用于预测的均值和用于续算的整组状态是两份不同工件，只留均值会丢失后缀所需的序列位置。图左侧绿色箭头携带完整状态跨过过滤线，目的地是后缀第一层而非 Deep 预测头。图右半的非行为查询线在行为投影那里聚合，随后只有非行为流经过注意力输出投影，两条流用不同方式做前馈更新。右半缩短的是同一候选内部的行为 token 序列。左半从一万六千到两千缩掉的是候选个数。只有满足这两个维度的计算定义，后缀才能在较少、较短的输入上继续计算，而仍与单候选完整走过前缀和后缀得到相同定义的隐状态。训练路径每条样本均到达两个预测深度，图中两处引擎筛选只用于在线推理。推荐侧若要映射此图，最好在模型输入表中区分普通物品属性、按物品查询出的目标相关历史，以及跨候选相同的用户状态。前两类会随首轮候选扩量增长，第三类共享范围受到实际分包限制。另一个实现细节是末层行为长度在前缀和后缀可以不同，但同一模型版本的后缀必须按生成时约定读取每类 token 的布局。状态维度对得上只解决张量形状，若截断顺序或 token 分组改了，值的语义仍可能错位。</p>
+<p>在第 <span class="math-inline">$\ell$</span> 层，候选的完整状态由该层映射对上一层状态递推。两个预测深度读同一结构的特征，各自的预测头参数独立。具体来说，先把非行为 token 展平，将当前层行为 token 的均值拼接上去，再送给相应深度的各任务头。这个读出只负责该深度的预测，续算状态仍存留原始二维 token。提前约定此接口可以使浅层训练和深层训练共享用户、广告与候选相关历史的初段编码，又保留两个深度分别拟合排序与价值的自由度。</p>
+<div class="math-display">$$
+\begin{aligned}
+H_i^{(\ell)}&amp;=F_\ell(H_i^{(\ell-1)}), \\
+r_i^{(\ell)}&amp;=\operatorname{Concat}\!\left(\operatorname{vec}(N_i^{(\ell)}),\operatorname{Mean}(B_i^{(\ell)})\right), \\
+p_i^a&amp;=h^a(r_i^{(\ell_a)})=(\mathrm{pLTR}_i^a,\mathrm{pCVR}_i^a,\mathrm{pAMT}_i^a).
+\end{aligned}
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$H_i^{(\ell)}$</span> 是候选 <span class="math-inline">$i$</span> 的整组中间 token，<span class="math-inline">$F_\ell$</span> 是第 <span class="math-inline">$\ell$</span> 层以及该层规定的序列截断，<span class="math-inline">$r_i^{(\ell)}$</span> 是预测头的输入，<span class="math-inline">$h^a$</span> 是深度 <span class="math-inline">$a$</span> 的相互独立的任务头组。浅层下标取 <span class="math-inline">$\ell_S=N$</span>，深层下标取 <span class="math-inline">$\ell_D=L$</span>。两个头只在各自深度读出三个数值，后缀直接使用 <span class="math-inline">$H_i^{(N)}$</span>。用户相关的共享状态也要随包可用。</p>
+<h3 id="section-6">2.2 双深度预测头和联合训练</h3>
+<p>先从价值和报价建立模型与业务策略的连接。价值预测由购买概率和金额构成，竞价函数在预测之外再读策略参数，得到供排序的最终报价。浅层和深层各执行一次，下式对任一深度成立。这里的价值是给定点击的条件期望，不含点击概率。排序信号来自学习精排次序的目标，不能直接把它当作校准过的点击率从而再解释成标准曝光收入概率。</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathrm{pGMV}_i&amp;=\mathrm{pCVR}_i\,\mathrm{pAMT}_i,\\
+b_i&amp;=\mathcal B(\mathrm{pGMV}_i;z_i),\\
+s_i^{\mathrm{ECPM}}&amp;=\mathrm{pLTR}_i\,b_i.
+\end{aligned}
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$\mathrm{pCVR}_i$</span> 是点击条件下的购买概率，<span class="math-inline">$\mathrm{pAMT}_i$</span> 是给定购买的期望交易金额，<span class="math-inline">$\mathrm{pGMV}_i$</span> 是两者的积，<span class="math-inline">$b_i$</span> 是竞价策略 <span class="math-inline">$\mathcal B$</span> 计算的报价，<span class="math-inline">$z_i$</span> 是广告主、候选和请求相关的竞价参数，<span class="math-inline">$s_i^{\mathrm{ECPM}}$</span> 是业务用于选择的分数。在模型联合训练时，COPR 排序项仍用记录的预排竞价 <span class="math-inline">$b_i$</span>。在线推理则把最新预测交给现有策略重新算。这样前者明确把不变的日志报价用于相对排序监督，后者才能真正反映价值头在不同深度的变化。排序项从一个请求的精排 ECPM 列表构造有序样本。作者按每十个位置切一块，每块采一人，跨块形成顺序对。原文用相对 ECPM 比值进入软间隔形式，更高排名应有更高的归一化相对分。每候选还有一个由小网络预测的正放缩因子，使得排序分的范围不受概率解释所限，并用正则鼓励它靠近一。价值项另做两路变换后的平方误差，点击后买的概率进 logit 空间，购买条件金额用 <span class="math-inline">$\log(1+x)$</span> 缓和大金额影响。监督标签都是精排预测或排序，作者没有在此报告分别由真实点击、实购和收入标签训练的任务头。</p>
+<div class="math-display">$$
+\mathcal L_{\mathrm{LTR}}
+=\sum_{(i,j)\in\mathcal P}
+\log\!\left(1+\exp\!\left[-\left(\frac{\mathrm{pLTR}_i b_i}{\mathrm{pLTR}_j b_j}-1\right)\right]\right)+R.
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$\mathcal P$</span> 是来自同一请求且满足 <span class="math-inline">$i$</span> 的教师排序高于 <span class="math-inline">$j$</span> 的样本对，<span class="math-inline">$b_i,b_j$</span> 为预排日志报价，<span class="math-inline">$R$</span> 是放缩因子的正则。模型输出的 <span class="math-inline">$\mathrm{pLTR}_i=\alpha_i\hat s_i$</span>，其中 <span class="math-inline">$\hat s_i$</span> 在零与一之间，<span class="math-inline">$\alpha_i&gt;0$</span>。正则在 <span class="math-inline">$\alpha_i&gt;1$</span> 时用 <span class="math-inline">$\alpha_i-1$</span>，其余情况用 <span class="math-inline">$1/\alpha_i-1$</span>。增减都离开零惩罚点。若复刻这一段，报价为零等数值边界的保护需要实际实现定义，正文公式并未给出处理办法。</p>
+<div class="math-display">$$
+\mathcal L_V=
+\sum_{k\in\{\mathrm{CVR},\mathrm{AMT}\}}\frac1{|\mathcal I|}
+\sum_{i\in\mathcal I}
+\left[g_k(\hat y_{i,k})-g_k(\tilde y^F_{i,k})\right]^2.
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$\mathcal I$</span> 为精排日志中的训练集合，<span class="math-inline">$k$</span> 选择 CVR 或 AMT，<span class="math-inline">$\hat y_{i,k}$</span> 是预排序任务头输出，<span class="math-inline">$\tilde y^F_{i,k}$</span> 是精排教师输出。<span class="math-inline">$g_{\mathrm{CVR}}$</span> 为 logit，<span class="math-inline">$g_{\mathrm{AMT}}$</span> 为 <span class="math-inline">$\log(1+x)$</span>。表格里的两个 MSE 也按这套变换算，不能将其直接换算成金额误差或实际购买概率的绝对误差。</p>
+<div class="math-display">$$
+\mathcal L=
+\sum_{a\in\{S,D\}}
+\big(\lambda_a^{\mathrm{LTR}}\mathcal L_{\mathrm{LTR}}^a+\lambda_a^V\mathcal L_V^a\big).
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$a$</span> 为浅层 <span class="math-inline">$S$</span> 或深层 <span class="math-inline">$D$</span>，<span class="math-inline">$\lambda_a^{\mathrm{LTR}}$</span> 和 <span class="math-inline">$\lambda_a^V$</span> 是固定损失权重。浅层目标直接更新前缀，深层目标经后缀回传后也更新前缀。因此前缀生成的特征既要支持尽早排序，也要保留足够的信息让后续三层继续细化。作者训练时让每条样本经过全部层和两组头，推理时只对首轮保留者调用后缀。把首轮选择直接移进训练需要重新定义数据分布，属于不同处理。</p>
+<figure><img alt="Table 4：模型和训练配置" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/8.jpg"/></figure>
+<p>Table 4 按左侧字段、右侧配置阅读。一层前缀和三层后缀共用 128 维宽度，注意力为两头，前馈网络在 128 和 256 之间扩缩，非行为侧有 32 组 token。这些数值说明浅深的区别首先是同一骨干里的截断深度，不能把一次调用它的前缀和另一次调用独立模型理解为这里的模块关系。价值由 CVR 乘 AMT，表中同时给出两个蒸馏变换，能核对公式确实对应实验实例。训练使用 14 天精排日志，后一日独立评估，Adam 学习率0.0001，128 张 96 GB H20 上跑一轮，每卡 batch 为两万。固定损失权重的数值、各行为序列究竟每层保留多少条、以及同一版模型下深度间的值分布仍未完整披露。该表支持按双深度和同等骨干复现对照，无法单靠它重建生产特征或估计训练步长随并行配置变化的结果。评估联合监督时也要确认比较对象都使用相同的教师和输入字段，否则容易把训练数据口径差误写成共享更新的效果。表中每卡 batch 属于训练超参数，和线上每包最多一千零二十四条的限制不同，两处参数不能互代。将每卡 batch 直接相乘也不能求得每步实际参与企业级排序对构造的请求数，因为样本格式、分片粒度和梯度累积策略还未按请求说明。</p>
+<h3 id="section-7">2.3 两轮过滤、续算和成本</h3>
+<p>首轮先准备全部候选的输入、跑前缀和浅层预测。在各包竞价成功后，引擎汇总候选，按 ECPM 和请求规则筛得第一集合。第二轮只加载第一集合中的候选，把浅层状态作为输入执行后缀。深层重新给出排序及价值，再触发竞价，最终按第二次 ECPM 纯排序选前四百。作者把业务规则放在首轮。如果另一个系统要求两个阶段都执行额度与保量约束，必须在复现时明确定义过滤顺序。由模型结构导致的两轮续算等价性，并不能直接证明规则前后移时仍会得到同一批候选。</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathcal C_q^{(1)}
+&amp;=\operatorname{Select}_{K_1}(\mathcal C_q^{(0)},s_q^{(1)};\mathcal R_q),\\
+H_i^{(L)}&amp;=F_{\mathrm{post}}(H_i^{(N)}),\qquad i\in\mathcal C_q^{(1)},\\
+\mathcal C_q^{(2)}
+&amp;=\operatorname{TopK}_{K_2}(\mathcal C_q^{(1)},s_q^{(2)}).
+\end{aligned}
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$\mathcal C_q^{(0)}$</span> 是请求 <span class="math-inline">$q$</span> 的召回池，<span class="math-inline">$\mathcal C_q^{(1)}$</span> 是第一轮保留集，<span class="math-inline">$\mathcal C_q^{(2)}$</span> 是送精排的候选。<span class="math-inline">$\mathcal R_q$</span> 是首轮引擎规则，<span class="math-inline">$K_1,K_2$</span> 是预算，<span class="math-inline">$s_q^{(1)},s_q^{(2)}$</span> 分别来自两次 ECPM。<span class="math-inline">$F_{\mathrm{post}}$</span> 按原来顺序组合第 <span class="math-inline">$N+1$</span> 层到第 <span class="math-inline">$L$</span> 层。满足同一输入、同一参数版本与候选独立前向时，后缀读取同一状态应与完整前向等价。作者报告在相同算子优化和混合精度下核对了部署数值，正文未给误差公差表。即便两轮路径都精确得到相同的幸存者输出，也无法复得全池 Deep 排序时潜在的被淘汰候选。算量模型先把候选无关计算剥离，再算各轮所有需要准备、预测和竞价的候选数。将同一模型全候选跑完与两轮路径对比时，被首轮淘汰的候选不再执行后缀，但保留候选多付一次竞价。将后缀从原始特征重算与从层边界继续对比时，阶段过滤一致，省掉的是保留候选重复的输入准备与前缀。这个分解对应后文两个不同性能对照，不能把所有节省归给缓存。由于行为序列逐层缩短，首层仅占四层中的一层，也可能承担高得多的候选条件处理成本。</p>
+<div class="math-display">$$
+\begin{aligned}
+\operatorname{Cost}_{\mathrm{single}}
+&amp;=|\mathcal C_q^{(0)}|\!\left(c_{\mathrm{in}}+\sum_{\ell=1}^{L}c_\ell+c_{\mathrm{bid}}\right),\\
+\operatorname{Cost}_{\mathrm{two}}
+&amp;=|\mathcal C_q^{(0)}|\!\left(c_{\mathrm{in}}+\sum_{\ell=1}^{N}c_\ell+c_{\mathrm{bid}}\right)
+ +|\mathcal C_q^{(1)}|\!\left(\sum_{\ell=N+1}^{L}c_\ell+c_{\mathrm{bid}}\right).
+\end{aligned}
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$c_{\mathrm{in}}$</span> 是候选特征读取、查表与 token 化代价，<span class="math-inline">$c_\ell$</span> 是第 <span class="math-inline">$\ell$</span> 层的单候选代价，<span class="math-inline">$c_{\mathrm{bid}}$</span> 是一次逐候选竞价代价。第一项按全候选数乘，第二项只乘保留者。式子只覆盖候选相关工作，没有计算包调度、公共用户状态、显存写读的成本。硬件的实际算子、片上和片外内存、带宽与候选分包分布都会影响每项节省最终表现为吞吐还是时延。</p>
+<h3 id="section-8">2.4 上线执行、竞价和显存状态</h3>
+<p>两次请求之间的标识由引擎维护。浅层以若干并行候选包执行，输入里提供本地索引查得的竞价参数。它把用于后缀的状态和必要参数留在生产 GPU，把包标识和候选的计算分数交还引擎。随着跨包合并、排序和筛选，原包行索引继续可用。引擎能按包与设备把入围行索引路由回原 GPU，从同一个包内缓冲取到保留行，只运行后缀。<strong style="color:#2563eb">缓存对象是待续算的浅层状态，过滤前写入所有候选，过滤后只读幸存者的行。</strong> 这使计算复用和显存压力分别受不同分布支配，前者随次轮候选数及其前缀代价变化，后者随首轮吞吐、包大小和存活窗口变化。</p>
+<figure><img alt="Figure 3：原部署和同机房 GPU 竞价拓扑" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/3.jpg"/></figure>
+<p>Figure 3 左边先把候选分包发给排序和价值模型，预测分值回到引擎，由引擎作为中间方带着 pGMV 去跨机房请求 CPU 竞价，再收报价、合并和套业务规则。右边的同机房部署缩短了负责竞价和预测的通信路径。每个深度都能从预测侧直接向 GPU 竞价拿报价，算出候选 ECPM，把合并与规则执行保留在引擎。青绿色缓存位于两张预测图之间，橙色的第二轮请求表示即使 GPU 上有状态，仍要等引擎完成跨包选择才进入 Deep。原图在竞价模块和 Deep 卡片之间画了直连，说明新拓扑下两轮各自需要竞价，报价随该轮 pGMV 刷新。请求规模、机房归属、预测图和业务决策位置都在图中。因此观测到的竞价 P99 变化包含设备、拓扑和中转方式的共同改变。若将该结果迁移到自己机房，预测回流、跨包汇总和缓存读取的时序需要重新测量，特别是单包优先级和整请求等待最慢包的区别。类似地，模型缓存读到一个原包时，续算对该包里幸存候选的集合执行。某包无幸存者就无后缀调用。为了复刻该图的调度语义，引擎保存的是包位置和组内原行号，需要正确对应候选 ID、预测 batch 和回传版本。有些请求首轮大部分幸存条目来自少数包，原 GPU 的二次请求负载会因此集中。压力测试应验证这种条件下能否守住首尾两个请求各自的时限。</p>
+<div class="math-display">$$
+B_q=b_{\mathrm{elem}}\,d\sum_{i\in\mathcal C_q^{(0)}}n_i^{(N)}.
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$B_q$</span> 是请求 <span class="math-inline">$q$</span> 的候选依赖缓存字节数，<span class="math-inline">$b_{\mathrm{elem}}$</span> 是每元素字节数，<span class="math-inline">$d$</span> 是隐藏宽度，<span class="math-inline">$n_i^{(N)}$</span> 是候选 <span class="math-inline">$i$</span> 在第 <span class="math-inline">$N$</span> 层后存下的 token 个数。请求 <span class="math-inline">$q$</span> 仍对首轮集合 <span class="math-inline">$\mathcal C_q^{(0)}$</span> 求和，包级共享的用户状态另计。论文给出每候选约 24 KB，首轮满包 1024 条约 24.6 MB，满请求约 384 MB。用每 GPU 每秒 1950 包、每包满额、平均存活上限按 100 毫秒保守估计，得到约 4.8 GB 驻留与 48 GB/s 写入。这个估计与显存硬上限的概念不同。假如线上出现大量 TTL 内仍在重读且受保护的状态、或者到达包在短时间集中，页式容量管理和清理策略决定峰值行为。</p>
+<figure><img alt="Table 5：服务、缓存和故障回退设置" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/9.jpg"/></figure>
+<p>Table 5 把漏斗、最大分包、压测设备和回退配置放到同一处。前两行说明一万六千条请求可以由至多十六个包执行，每包上限 1024 条，不因此推断同时跑满十六包就是每请求的常态。线上时限为 50 毫秒，缓存保留时限为 100 毫秒，给首轮与次轮之间留出两倍的时间预算。若 Deep 已经借用缓冲区，即便 TTL 过去也保护该条目直至读完。服务 GPU 是 72 GB 的 Pro5000，标称带宽 1345 GB/s，两张图采用相同混合精度。每张卡 15 GB 的硬上限约为估计驻留量的三倍，新写入超额度会被拒绝，避免因缓存分配耗尽整卡显存。模型切换时先停止接收新浅层请求，等待旧条目过期与正在执行的 Deep 完成再启用新参数。最后两行是结果解释最重要的边界，回退以包为单位，部分批次使用浅层 ECPM、其他包仍用深层 ECPM，由引擎直接合并，原文没有跨深度校准。于是链路能在缓存不可用时继续，但包间排序刻度及故障期间业务分布仍需单独测量。工程上还要明确是否以抵达第二轮的时间、进入 GPU 执行的时间或缓存条目借出的时间来判定可继续，因为引擎转发和本机排队占用的是不同环节，改变 TTL 也可能让超时率和容量压力朝不同方向走。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 样本与目标一致性</h3>
+<p>论文从大规模电商广告系统采样 15 天，合计超过十亿条请求，前 14 天训练，末日评估。日志样本通常只含约四百条真正进入精排的候选，并有精排 ECPM 次序、出价和价值预测。对于候选选择实验，另回放评估请求中至多一万六千条预排候选，同时给两深度打分。前一套样本回答的是教师输出能否被学生拟合，后一套回答早筛是否保住后面的候选对象。生产基线中，排序是 Transformer，价值量由带 DIN 行为处理的多任务 MMoE 估计。作者还分别只训浅层和完整深层，使用相同输入和数据作单深度对照。</p>
+<figure><img alt="Table 1：与精排教师的一致性" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/5.jpg"/></figure>
+<p>Table 1 的从左到右三列分别读 gAUC、CVR MSE 和 AMT MSE。gAUC 的正样本是赢得精排竞价并进入重排的候选，负样本是其他进入精排但未获胜的候选。每个请求内部用预测 LTR 乘日志报价排序、算 AUC，再对请求求平均。生产行 0.8289 是该定义下的基线，联合模型浅层 0.8494 高出 2.05 个百分点、深层 0.8596 高出 3.07 个百分点。若只看联合训练相对于单头训练的对照，浅层由 0.8422 到 0.8494，深层由 0.8563 到 0.8596。交易转化的误差从生产 0.57935 降到联合浅层 0.41586、联合深层 0.38605。金额误差从 0.06140 到 0.05037 和 0.04645。完整深层单训的 CVR MSE 已有 0.38642，联合后只下降 0.00037。联合深层的金额误差相对单训 0.05391 则约低 13.8%。因此可以支持两头共存和共享前缀，且这几列分别有不同幅度的改善。它提供的是和现有精排的一致性，读取分数等价性和价值校准时还需借助原标签分桶。各行的 CVR 与 AMT 误差经过不同非线性变换，不能比较两列谁离真实用户行为更近。比如接近极小购买概率时，同样的概率绝对偏差会在 logit 空间形成更大的距离。评价二次出价时，要另外看哪些概率档这样变化之后会触发广告主不同幅度的出价调整。</p>
+<p>这个表更适合回答训练过程中的分支耦合是否出现明显冲突。生产模型对照还引入了模型类别和任务合并区别。相同深度的联合对照把大部分骨干差异限制住，但作者没给多个训练种子或置信区间，也未逐一改变价值损失与排序损失的权重。深层和浅层分数用于不同候选分布，更好的全局 gAUC 或更低的 MSE 也不能自动解决异深度回退时视同一刻度合并的问题。若要确认收益来自哪部分，应同时测固定学到参数后的两种推理方式，以及同一推理方式下不同训练目标。</p>
+<h3 id="section-11">3.2 候选保留与预算扫描</h3>
+<p>选人一致性需要针对每次请求定义参考集合，然后以参考集合的大小做分母。论文让引擎分别产生浅层选择和两轮选择，比较的对象分别为全池 Deep 的前四百与精排在线日志前十，前者是算法上界参照，后者反映既有线上下游胜者。两类参考没有共同的分母，不能把两个百分比当成同一种召回指标。</p>
+<div class="math-display">$$
+\operatorname{HR}=\frac1{|\mathcal Q|}
+\sum_{q\in\mathcal Q}\frac{|S_q\cap T_q|}{|T_q|}.
+$$
+</div>
+<p>公式中的符号解释如下。<span class="math-inline">$\mathcal Q$</span> 为回放请求，<span class="math-inline">$S_q$</span> 为相应预算下被选中的集合，<span class="math-inline">$T_q$</span> 为比较用参考集合。第一类把浅层前 <span class="math-inline">$K_1$</span> 与全候选深层前四百比较。第二类固定日志精排前十作为 <span class="math-inline">$T_q$</span>，拿完整两轮入围集和它比较。每次请求先对参考集合取保留比例再求均值，因此不能由 HR 推出受影响广告的绝对规模、收益权重或真实成交额。</p>
+<figure><img alt="Figure 4：离线保留率与独立线上预算扫描" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/4.jpg"/></figure>
+<p>Figure 4 的四个面板必须按不同参照读。面板 a 固定全量 Deep 前四百作参考，横轴浅层预算从 400 加到 1000，保留从 83.16% 到 96.96%，加到 2000 则为 98.98%，4000 时 99.59%。面板 b 固定第二轮给精排四百条，第一轮从 400 升到 2000，精排日志前十保留只从 97.34% 到 98.27%，继续翻倍仅到 98.36%。两个纵轴范围也不同，不能按斜率外观直接比较。面板 c 固定首轮两千，看次轮预算从 100、200 到 400，参考精排胜者的保留率相应为 90.19%、96.12%、98.27%。即使第一轮对 Deep 接近饱和，第二轮预算压小仍会明显丢精排胜者。面板 d 单独看七日线上预算试验，左轴是相对 Production 的 RPM 提升，右轴为绝对 P99。2000 处为 +2.14% 和 45.1 毫秒，4000 处到 +2.31% 和 50.3 毫秒。此面板独立接入线上用户请求，测量了流量与营收。三个离线面板只读对应参照集合，无从预测每个新增候选的收入贡献。选用 2000 由收益和尾延迟一起支持，也要求二轮预算固定为四百才有该含义。要确定新系统中的合理档位，应重画自己的四条曲线，并在同一个流量窗口采集指标。尤其当请求级参照集合中存在特别高价的广告时，一样的保留率损失可能会对应很不相同的收入变化。</p>
+<p>预算扫描中，1000 到 2000 付出 1.3 毫秒 P99，换来相对基线的 RPM 提升多 0.37 个百分点。2000 到 3000 的额外改善是 0.11 个百分点，尾延迟加约 2.1 毫秒，再提高到 4000 只有 0.06 个百分点。越靠后每多保留一千候选的收益越小，额外时延反而上升。这里的 2000 样本点 P99 用图中精度 45.1 毫秒，表 3 的两轮版本报告 45 毫秒，两者呈现来源分别为预算扫描和主线上对照。更多候选时为它们交易价值重投、查缓存和跑后缀的系统负担一起增加，不能从这一轨迹求出某一个机制的边际开销。</p>
+<h3 id="section-12">3.3 端到端负载与机队成本</h3>
+<p>端到端负载在 72 GB 的 RTX PRO 5000 Blackwell 上压测。作者使执行器使用相同算子优化、按接近生产平均批大小分布送包，比较在同一硬件利用率阈值下的吞吐与 P99。文中的吞吐单位是完成的候选包每秒每卡，双轮方案包括完整的首轮与次轮执行。一个请求常由多个包并行完成，不能将包每秒等同请求每秒或候选 item QPS。请求 FLOPs 是另一列，估计一次完整请求的预测算量。</p>
+<figure><img alt="Table 2：离线负载下的分包吞吐、延迟、显存与算量" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/6.jpg"/></figure>
+<p>Table 2 的四行对应四种执行方式。全池 Full Deep 需要约 1250 GFLOPs 每请求，测出每卡每秒 800 个完成包、P99 56 毫秒。两轮但重算降到约 460 GFLOPs，吞吐 1200、P99 63 毫秒。后者吞吐高些，尾延迟仍比单轮全深层更高，说明最后完成时间会受双轮同步和重算路径共同影响。真正续算这一行约 420 GFLOPs、1950 包每秒每卡、P99 45 毫秒。它与重算使用相同检查点、第一轮保留者和精度，因此 460→420 GFLOPs、1200→1950 包每秒以及 63→45 毫秒更适合衡量复用本身对这套负载的作用。全池 Deep 到续算的 1250→420 涉及一次大规模候选截断，约 12.5% 的候选进入后缀。显存列中的 12.8 GB 是预测执行图与工作激活等约 8 GB，再加估计的 4.8 GB 驻留缓存。表中 10 GB 的重算基准没有这块缓存。整卡标称 72 GB 与线上设定的 15 GB 缓存硬上限是不同量，不能用 12.8 GB 反推出缓存真实峰值。本文在固定检查点下增加的吞吐幅度远大于记在表内的算术差额，因为输入准备、寻址与中间结果转移也被省去，同时系统中仍存在首次状态写入。数据不足以按硬件事件拆分这部分吞吐收益，但足以提示迁移时将重复前缀 FLOPs、embedding 读取和同步等待分别计时。</p>
+<p>生产行列出的 2100 是原 LTR 服务的一张卡的可持续吞吐，论文把另一个 GMV 服务的机器数估成 LTR 的七成。若原 LTR 机队作一份，则完整生产预测基线为 1.7 份。等负载换算时，OmniPreRank 需要的相对份额约为 <span class="math-inline">$(2100/1950)/1.7=0.633$</span>，因此在统一进行两个预测任务时，即便单卡包吞吐低于单独 LTR，也得到机队减少 36.7%。这项数字没有把竞价 GPU、引擎服务和网络基础设施都计入，也不是原文给出的硬件盘点。报告中同机房 GPU 竞价 P99 约从每轮 10 毫秒到 2 毫秒，与回退时仅影响一小部分包的陈述共同支持可部署性。论文未披露回退占比的分位数、细分触发率与顾客侧成功率。</p>
+<h3 id="section-13">3.4 分流在线实验</h3>
+<p>在七日、每组 10% 流量的线上对照中，作者比较不同推理形态相对同一个 Production 的收益。浅层版本只用联合模型浅层输出，深层版本用其深层输出对全候选跑一轮，实际方案先筛再续算。报告的 RPM、ROI 和 CTR 变化是各组相对旧生产的变化，P99 是延迟绝对值。</p>
+<figure><img alt="Table 3：三个在线版本对生产基线" loading="lazy" src="../assets/images/omniprerank-progressive-computation-reuse/7.jpg"/></figure>
+<p>Table 3 的浅层单轮为 RPM +1.29%、ROI +0.77%、CTR +0.95%，P99 38 毫秒，预测机器列没有填数。全候选深层行获得最高的三个相对收益，分别是 +2.35%、+1.22%、+1.78%，同时 P99 到 56 毫秒，预测机器按等负载换算多 54.4%。实际两轮为 +2.14%、+1.09%、+1.34%，P99 45 毫秒、等负载预测机器少 36.7%。参照的 Production P99 是 40 毫秒，因此这套部署虽然比全候选深层快 11 毫秒，仍比旧生产慢 5 毫秒。论文说的 91.1% 是对同一 Production 的相对 RPM 提升之比 <span class="math-inline">$2.14/2.35$</span>，不表示总收入接近对方的 91.1%，也不等于每个流量分层或每一项商业指标都保住同样幅度。两轮改变了候选选择、共享模型的计算路径以及竞价部署，因此读者可把在线幅度贴在整个推理版本上，无法从此表把 +2.14% 分给缓存、联合训练、GPU 竞价中的任一个。原文说已在生产全量部署，表中实际展示的证据窗口仍是带分流的七天。若关心已有系统里的首轮服务目标，浅层行能说明单轮部署也有一定收益，但缺失机器列，不宜假设它一定是最便宜可用形态。若关心用更深的模型提高价值估计，则应在同样的预测时限内固定分包、候选流量与竞价调度后，再比较收入和机器量。</p>
+<p>四个实验侧面的关系可以按顺序看。预测一致性支持浅深同训起码在数据给定范围内得到更接近教师的输出，预算回放支持把深算限定在保留集，固定检查点的重算压测确认状态复用能减少等待，而线上实验确认整条链路改善了已观测商业目标。这几个论证的样本、控制力度和分母都不一样。特别是线上表现尽管方向一致，论文没有提供分桶单元、置信区间、绝对曝光数和长尾业务切面，不能由七日主结果判断任何高峰或新库存分桶都会得到同样收益。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 对预排继续算的判断</h3>
+<p>OmniPreRank 可复用的部分是把业务过滤作为计算图外的真实边界，再要求前缀留下够后缀继续算的数据。对双塔或简单的用户侧共享，候选端多读一遍可能还能接受。对已有目标条件历史与交叉注意力的预排，候选侧的首层状态本身更贵，在第一轮会写全量而第二轮只读部分，因此算力节省、状态容量和尾时延可分别量化。若系统中的后续模型必须读取生产前段未见的重特征，可从幸存候选处再引入新 token，但要重新训练并重新检验状态与新增条件是否相容。文章结尾提出让精排也继续处理这些 token，当前实验证明的是同一预排里的一个过滤点可以这么组织。</p>
+<h3 id="section-16">4.2 证据边界和接下来需要验证的点</h3>
+<ul>
+<li>训练可见的是实际流入精排的候选，线上浅层看见全召回池。冷广告或某些按规则保留的候选未必跟教师拟合样本同分布，尤其当候选量突然放大时，较低的预算会改变样本进入后续的概率。</li>
+<li>显式状态复用建立在候选维独立。在有跨候选注意力、配额依赖的上下文归一化或全列表特征时，过滤改变同一候选输入，原文给出的续算等价性就要重新验证。</li>
+<li>包级故障后的浅深 ECPM 直接合并。模型版本和原包行号能正确对齐，仍不能推出两组分数刻度相同。部分包失败也可能让流量来源或包大小与回退概率相关，造成有方向的排序扰动。</li>
+<li>包吞吐和预测机队估算覆盖的是当前负载阈值、包分布与预测设施。GPU 竞价直连的使用量、缓存拒绝及跨包等待需要量化后才能推算全链路资源变化。七日线上表也没有置信区间和跨流量分层的数据。</li>
+</ul>
+<p>先用同一检查点分三步做影子回放。给完整池执行端分别跑 Deep，与按原行索引续算的每个幸存候选配对，核对 logits、价值成分和进入规则前的 ECPM。再保持首轮保留集不变切换重算与复用，把第二次特征拉取、前缀开销、状态读写和两轮竞价时间分别打点，复验哪些量改变了第 99 百分位，哪些只改变峰值资源。最后仅扫首轮预算和回退配置，按包大小、活动峰谷、回退成因与新老候选切片，同时报两种参考集合的保留率、实际超时率和整体收入变化。这样可以判断保住下游胜者的斜率以及什么条件下新增 GPU 缓存反而成为容量约束。</p>
+<p>对线上接入，另一个可独立跟进的验证是缓存故障注入。记录明确拒写、设备不可达、TTL 过期和第二轮超时分别占多少，比较原始直接混排、浅层统一回退或只在故障包内做分数校准对候选的改变。实验需要固定同一个首轮业务选择与出价策略，并将异常处理的分母按包和按整请求分别报告。若要估算资源总量，则应在相同请求率和峰值目标下将原排序加价值预测、第二轮新增的竞价 GPU 和各种回退路径都折算到机器与能耗，避免把预测机队缩减等同整个广告链路预算缩减。此外，需在高峰等负载情况下单列风险指标，例如少数长尾候选无法进入次轮、触发保量规则的包受到直接混排影响，或者摄入的竞价参数版本发生切换时两轮出价重放不一致。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>LAMP：用语言对齐的多兴趣并行解码做生成式推荐 | liuzhao09</title>
+<meta content="一次骨干前向读取多兴趣槽，逐合法商品完整 SID 聚合后用 LogSumExp 融合；语言双向对齐限训练。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / lamp-multi-intent-parallel-decoding</p><h1 class="paper-title">LAMP：用语言对齐的多兴趣并行解码做生成式推荐</h1><p class="paper-dek">一次骨干前向读取多兴趣槽，逐合法商品完整 SID 聚合后用 LogSumExp 融合；语言双向对齐限训练。</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">生成式推荐</span><span class="tag">语义ID</span><span class="tag">2026-12-02</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>香港科技大学</dd></div><div><dt>记录日期</dt><dd>2026-12-02</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 全目录下一物品任务中的三类约束</a>
+<a class="toc-l2" href="#section-3">1.2 合法前缀截断与幽灵元组</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 语义标识符与多兴趣读出</a>
+<a class="toc-l2" href="#section-6">2.2 软优胜混合训练与槽责任</a>
+<a class="toc-l2" href="#section-7">2.3 仅训练的双向语言对齐</a>
+<a class="toc-l2" href="#section-8">2.4 单次骨干前向与全目录排名</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 同目录协议下的主比较</a>
+<a class="toc-l2" href="#section-11">3.2 匹配控制与分词器敏感性</a>
+<a class="toc-l2" href="#section-12">3.3 长尾监督和超参数</a>
+<a class="toc-l2" href="#section-13">3.4 编码、目录扫描和批量服务</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 多兴趣和目录分辨率是两条不同的设计轴</a>
+<a class="toc-l2" href="#section-16">4.2 局限与验证顺序</a></nav><article class="article markdown-body"><h1>LAMP：用语言对齐的多兴趣并行解码做生成式推荐</h1>
+<p>Yixuan Xu、Yuheng Chen、Fan Zhang 等来自香港科技大学与携程集团，第一作者所在单位为香港科技大学数学系。论文于北京时间 2026 年 11 月 30 日 23:32 提交 v1，列入美东 12 月 1 日的 arXiv 公告。本轮核对了三域的全目录实验、训练辅助任务和服务计时边界，未核验到独立实现入口。 <a href="https://arxiv.org/abs/2611.41409">arXiv:2611.41409</a></p>
+<p><strong style="color:#c2410c">较长的语义标识符能容纳更多可分辨商品，却让自回归推荐增加串行解码步骤，合法目标也可能在前缀束搜索中提前退出。一次前向分别预测各位置的边缘分布可以去掉这条串行链，但历史同时指向多个候选时，独立码位会把不同意图的码字拼成同分的无支持组合。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 全目录下一物品任务中的三类约束</h3>
+<p>给定按时间排列的历史交互，论文训练推荐器把真实下一物品排到全目录前列。用户在浏览或购买记录中可能几次选择同一商品，所以真值既可能是没有出现过的物品，也可能已在历史中。LAMP 用商品标题历史驱动底座。标题能够描述观察对象，但商品是否为同款、不同规格、相近替代品、常一起购买的配件，仍要由目录标识和行为监督共同厘清。模型最终返回商品，而非面向用户生成一段商品描述。适配 LLM 至少包含三个约束：目录身份是否可分、同一次请求里应如何表示数种合理兴趣、系统能否以可接受的成本返回完整候选列表。</p>
+<p>语义标识符把商品表示成离散码字序列。相近商品在某些位置共享分类参数，类目或属性线索可以沿码字重复利用，对少见商品的参数学习尤其有帮助。但商品数量增长后，若有效代码空间覆盖不足，不同商品会进入一个桶。到了检索阶段，同一桶的物品得到完全一样的分数，即便模型正确识别了用户想买的类别，也无法从现有打分信息分辨桶内哪个商品应靠前。为每个位置分配相同的类别数只定义了名义组合数，实际有多少区别由数据分布、量化方法和训练可见商品覆盖共同决定。测试应统计涉及冲突的商品比例、桶大小和固定平局规则，同时核对 Recall 或 NDCG，才能把表征不能区别与排序模型未学会区别分开。</p>
+<p>一种扩容思路是延长码串，再令模型按前缀逐位生成。每一步判断合法扩展，目录前缀树能剔除未注册的路径，可真实商品如果到后几个码位才体现关键差别，早期分数稍弱就仍可能被移出有限宽度的 beam。增大 beam 会把更多分支保留到之后，代价是更大的分支状态、更多候选验证和更高峰值显存。对 32 个码位而言，即使复用历史 KV，每次码字预测仍先依赖此前的选定前缀。同一底座在受控比较中可能既受码格式影响，又受 decode 迭代影响，因此只说模型尺寸相同便将差距归在一个模块上会误读实验。</p>
+<p>另一种思路由一个历史状态一次输出所有码位的分布，再从每个商品的真码查出对应位置分数。目录可以并行计算，但同一组边缘分布只描述单峰的可分解结构。某款桌游和一套画材可能都符合最近历史的不同片段，却各有一套相互配合的属性。逐位置汇总“桌游或画材”的支持，再相乘评估物品，会让一个目录里确实存在、却与本次请求相关性较弱的交叉组合获得意外高分。全目录精确排序解决遍历或近似召回损失，不能改变模型计算出的并列。作者希望缩短前向深度，同时保留组合层级上的相关性。</p>
+<h3 id="section-3">1.2 合法前缀截断与幽灵元组</h3>
+<p>三个约束在同一个小例子中可以分开观察。上部关注自回归过程保留了哪些分支，中部关注位边缘的合成，下部关注完整商品究竟在哪一步得到分数。</p>
+<figure><img alt="Figure 1：合法前缀裁剪与幽灵配对" loading="lazy" src="../assets/images/lamp-multi-intent-parallel-decoding/1.jpg"/></figure>
+<p>Figure 1 的上路从历史出发展开多层前缀，其红叉标记一个仍然可能走到合法商品的分支退出 beam。前缀被丢掉以后，后续码位即使能提供更强区分也没有机会补救。中路有两个概率各半的受支持商品码 (0,0) 与 (1,1)。如果模型只保留两列分别为二分之一的位边缘，那么各列相乘后，图中 (0,1) 与支持元组同分。目录约束只能保护“输出是已注册商品”这一条件。只要 (0,1) 本身就是目录的一行，它仍会争夺 Top-10。这里的幽灵组合说的是<strong>当前用户历史缺乏支持</strong>，不要求这个商品就在目录之外。下路以四个并行槽示意，同一个槽先为商品的所有码字评分，再把该商品跨槽的整码分数合并。若第一槽在两个码位上一起看好零、第二槽一起看好一，交叉商品在每个槽内部总会丢掉一处优势。图中输出仍按真实目录行打分，目录未注册的拼接不会另行入榜。三路使用的评分规则和搜索深度不同，这个解释证明了可表达性差别，尚未给出真实业务中幽灵候选有多常见。</p>
+<p>把多兴趣引进一个冻结的离散目录还不够。行为训练里，每次只有一个下一商品真值，训练频率低的物品很少直接就其码字更新共享读取头。码字索引只在对应的子空间内有意义，预训练模型也无法仅凭数字知道“和标题有关的哪部分应该打高”。这样，一次记录里虽然可能出现两个兴趣，多个槽也有可能学成同质读出，或某一个槽早期取得很高责任以后消耗大部分监督，使其他槽长期只接收很弱的梯度。因果注意力让槽自左向右可看到越来越多的先行槽，提供角色不完全对称的条件。它本身还不能替代对训练信号分配的设计。后面需要结合训练目标、完整商品得分与槽之间的预测差异才看得出多读出是否有效。</p>
+<p>作者在两端补足监督。历史端训练模型续写真实下一标题，给槽的状态和历史表示引入语言空间的梯度。目录端用训练可见商品的标题与细分类目预测其已确定的 SID，让共享分类头直接接触低频商品文本。前者利用每个序列样本对未来购买的语义信号，后者把单个物品的静态内容与目录位置关联。因果遮罩把真实未来标题挡在推荐槽的可见历史之外，避免把辅助目标变成测试时不可用的输入。这种做法对线上推理成本的承诺仅涉及辅助目标移除后的路径，四个兴趣槽、码位分类和目录查表仍是推理开销。</p>
+<p>实验最适合回答的是，在三个静态、可全目录遍历的商品域中，采用长码、多读出及文字监督的完整系统能否获得更优下一物品排序，以及延迟主要发生在历史编码还是目录扫描。它同时把一个更具体的工程问题摆上台面。在同一个历史状态下，完全相同的码桶与语义不支持的交叉组合来自两个不同原因。前者须扩展或改善目录编码，后者须改善请求到码的映射和跨位置评分。两者在最终 Recall 上都可能表现为错排，诊断时应优先保留桶大小、合并前后的各槽分数和候选命中漏斗，避免只在最终指标下降后猜测是码本、束宽还是兴趣压缩。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 语义标识符与多兴趣读出</h3>
+<p>准备目录时，作者将商品内容嵌入经 PCA 降维，再用优化乘积量化学习旋转及分块码本。标准 LAMP 在三个域分别拟合 OPQ32，各码位量化旋转后向量的一块，以对应码本中的索引表示。正文另试验残差码与 SimHash。残差量化对上一轮近似误差再编码，分块的 OPQ 则在固定子空间取独立的类别标签。因此，短残差码的首位与 OPQ 的首位不承载同一种层级语义，比较长度时要连同编码方式一起读。令目录行有如下表示。</p>
+<div class="math-display">$$
+\mathbf c(i)=(c_1(i),\ldots,c_M(i)),\qquad c_m(i)\in\{0,\ldots,V-1\}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$i$</span> 是真实商品，<span class="math-inline">$M$</span> 是码位数，<span class="math-inline">$c_m(i)$</span> 为该商品在第 <span class="math-inline">$m$</span> 个位置的索引，<span class="math-inline">$V$</span> 是每一位置的类别容量。默认 32 位、每位 256 类，物品行每位可用一字节存储。多件商品可能拥有相同的整行代码，此时仍展开成各目录条目并按商品 ID 升序打破平局，不把同一个 SID 当成一个真值。论文的碰撞率统计含义是“所属桶至少还有一个其他商品”的目录条目占比。</p>
+<figure><img alt="Figure 2：单次推荐与两种训练监督" loading="lazy" src="../assets/images/lamp-multi-intent-parallel-decoding/2.jpg"/></figure>
+<p>Figure 2 上路从按时间输入的标题序列及四个学习向量开始。因果底座计算出所有兴趣槽的末层状态，一个共享 SID 头将各状态映射到同一套位置和分类坐标。随后目录查表按一件商品的整行取出各位置的分数，<strong>先按槽完成商品整码计分，再由右侧的 LogSumExp 融合</strong>，返回精确 Top-10。上路中从左到右的数据依赖在训练和推理都成立，但只有离线或线上评分才需要走完整目录。训练的推荐损失直接在观测真值的那一行查码，右下配色柱表示该真值经这个评分后对不同槽的责任，用来分配梯度。下路两支复用中间的因果骨干，用不同输入、头部或输出矫正同一个推荐评分空间。单商品对齐把标题和细类送入专用读出后，复用上路的 SID 分类参数，得到各位置的真实码交叉熵。下一标题则在所有兴趣槽右边追加起始向量与目标词，走词表头。未来目标位于因果序列右侧，所有左侧兴趣槽看不见真实答案。图上可见共享骨干和共享 SID 头是两层不同的共享关系。推理的单次前向描述输入历史和四个槽一起计算，它仍需要按目录查分及排序；图中训练监督区域整体退出请求路径。</p>
+<p>每个槽可以访问历史、本位置和之前的槽，后一个槽的可用上下文因此比前一个多。交换学习向量会改变可访问的槽状态，即使分类头完全相同，也给不同读出提供不同的条件。分类时把 <span class="math-inline">$K$</span> 个槽一起乘到 <span class="math-inline">$MV$</span> 个无偏权重行，再在每个位置的 <span class="math-inline">$V$</span> 类内归一化。</p>
+<div class="math-display">$$
+p_{km}(v\mid x)=
+\frac{\exp(\mathbf W_{mv}^{\mathsf T}\mathbf h_k)}
+{\sum_{u=0}^{V-1}\exp(\mathbf W_{mu}^{\mathsf T}\mathbf h_k)},
+\qquad
+s_k(i\mid x)=\frac1M\sum_{m=1}^{M}\log p_{km}(c_m(i)\mid x).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$x$</span> 为标题历史，<span class="math-inline">$\mathbf h_k$</span> 为第 <span class="math-inline">$k$</span> 槽的末层状态，<span class="math-inline">$\mathbf W_{mv}$</span> 是位置 <span class="math-inline">$m$</span> 上代码类别 <span class="math-inline">$v$</span> 的分类权重，<span class="math-inline">$u$</span> 枚举该处所有类别。<span class="math-inline">$p_{km}$</span> 是位置条件概率，<span class="math-inline">$s_k$</span> 是给商品 <span class="math-inline">$i$</span> 的码位平均对数概率。指数化后是码位概率的几何平均，便于比较不同码长，也让高分依赖同一槽覆盖商品的各个位置。一个槽内仍采用位置独立假设。跨槽混合能表示更多组合结构，前提是学习出的槽分布有所区别。</p>
+<h3 id="section-6">2.2 软优胜混合训练与槽责任</h3>
+<p>用 Figure 1 的二元例子可检验先聚合哪一条轴。令一个槽在两个位置各以 <span class="math-inline">$1-\epsilon$</span> 偏好零，另一个同等强度偏好一，且各槽先验相同。整码先计算槽内几何平均，再到槽之间融合，会得到下式对比。</p>
+<div class="math-display">$$
+a=(1-\epsilon)^{\beta/2},\quad d=\epsilon^{\beta/2},\qquad
+\frac{a^2+d^2}{2}-ad=\frac{(a-d)^2}{2}&gt;0.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$0&lt;\epsilon&lt;1/2$</span> 是槽在每个位给非偏好类别的概率，<span class="math-inline">$\beta&gt;0$</span> 是融合前的尺度，<span class="math-inline">$a$</span>、<span class="math-inline">$d$</span> 分别是优势和弱势概率的幂值。第一项是支持商品在两槽中的平均贡献，<span class="math-inline">$ad$</span> 是交叉商品的平均贡献。当两槽偏好有差异，这个差是正的。逐位混合则依旧得到均匀的边缘。只要先把分数存到一个综合码位分布，就无法恢复同一槽赋予两个位置的联合支持。若所有槽完全一样，上式的分离条件消失。本文也没有要求槽中商品严格对应人可解释的兴趣类别。</p>
+<p>每个推荐样本只提供一个真实目标。训练时对其真实整码在所有槽各算一分，然后通过负对数混合形成损失。</p>
+<div class="math-display">$$
+\mathcal L_{\mathrm{mix}}
+=-\frac{1}{B\beta_{\mathrm{train}}}
+\sum_{b=1}^{B}\log
+\left(\sum_{k=1}^{K}\pi_k \exp(\beta_{\mathrm{train}}s_{bk})\right),
+\qquad s_{bk}=s_k(y_b\mid x_b),\quad \pi_k=1/K.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$B$</span> 为推荐微批样本量，<span class="math-inline">$b$</span> 指一条样本及其标题历史 <span class="math-inline">$x_b$</span>，<span class="math-inline">$y_b$</span> 为真值商品，<span class="math-inline">$s_{bk}$</span> 是第 <span class="math-inline">$k$</span> 槽的真值整码分，<span class="math-inline">$\pi_k$</span> 为均匀先验。训练尺度 <span class="math-inline">$\beta_{\mathrm{train}}$</span> 为正。只有一个槽时，归一化恢复平均逐位置 CE。若 <span class="math-inline">$\beta_{\mathrm{train}}=M$</span>，指数中的量等价整码位置概率的乘积，带先验的池化才对应归一化的混合代码分布。默认是 <span class="math-inline">$M=32$</span>、<span class="math-inline">$\beta_{\mathrm{train}}=4$</span>，这里使用温和的置信度集中。趋近于零时，各槽平均分摊监督，可能逐渐冗余。尺度过大时，最高分的槽几乎吃下所有梯度，尚未熟练的槽可能一直没有有效反馈。</p>
+<div class="math-display">$$
+r_{bk}=\frac{\pi_k\exp(\beta_{\mathrm{train}}s_{bk})}
+{\sum_j\pi_j\exp(\beta_{\mathrm{train}}s_{bj})},\qquad
+\bar r_k=\frac1B\sum_b r_{bk},\qquad
+\mathcal L_{\mathrm{bal}}=\sum_k\bar r_k\log(K\bar r_k).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$j$</span> 枚举同样的 <span class="math-inline">$K$</span> 个槽，<span class="math-inline">$r_{bk}$</span> 是某一真实物品的软归因，<span class="math-inline">$\bar r_k$</span> 为微批平均。最后一项为平均责任到均匀先验的 KL，作用在批级使用率，允许每个样本内部仍有明显偏好。<strong style="color:#c2410c">当所有槽预测相同，平均责任也能恰好均匀。</strong> 这个正则需要配合独立多样性诊断。作者另外核对槽间 Top-10、概率分布距离以及有效槽数。</p>
+<div class="math-display">$$
+\frac{\partial\mathcal L_{\mathrm{mix}}}{\partial z_{bkmv}}=
+\frac{r_{bk}}{BM}\bigl(p_{bkmv}-\mathbf 1\{v=c_m(y_b)\}\bigr).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$z_{bkmv}=\mathbf W_{mv}^{\mathsf T}\mathbf h_{bk}$</span> 是样本 <span class="math-inline">$b$</span> 的槽 <span class="math-inline">$k$</span> 对位置 <span class="math-inline">$m$</span> 类别 <span class="math-inline">$v$</span> 的未归一化分数，<span class="math-inline">$p_{bkmv}$</span> 是该位置的概率，指示函数仅在真实码字位置为一。括号是标准多类 CE 误差，外部责任系数对同一个槽的所有码位相同。乘性系数使解释整个目标更好的槽在每个位置都多承担一些监督，链式法则再与分类权重相乘并对位置和类别求和传给槽状态。它解释了已有相对优势如何传到全部码位，并没有直接约束单个槽必须专攻某个类目。</p>
+<h3 id="section-7">2.3 仅训练的双向语言对齐</h3>
+<p>历史预测标题和商品预测代码各有输入。标题目标放在历史、兴趣槽和标题起始向量后，以教师强制预测下一词和结束标记，共享骨干经绑定词向量的词表头训练。商品代码对齐则用训练可见条目的标题和细类，追加专用物品读出向量，从同一 SID 头出位分类分布。分词后一模一样的物品提示如果映射到不同 SID，便不能作为无歧义标签使用，作者过滤了这类提示。对齐样本在合格物品中均匀采样，和购买频率分离。这使罕见商品即使很难成为序列真值，也可更新自己的全部码位分类行。</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathcal L_{\mathrm{title}}
+&amp;=-\frac{1}{\sum_b L_b}\sum_b\sum_{j=1}^{L_b}
+\log p_{\mathrm{LM}}(t_{b,j}\mid u_b,t_{b,&lt;j}),\\
+\mathcal L_{\mathrm{align}}
+&amp;=-\frac1{|\mathcal A|M}\sum_{i\in\mathcal A}\sum_{m=1}^{M}
+\log a_{im}(c_m(i)).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$u_b$</span> 包含历史、兴趣槽及标题起始位置，<span class="math-inline">$t_{b,j}$</span> 是包含结束标记的第 <span class="math-inline">$j$</span> 个标题词元，<span class="math-inline">$L_b$</span> 是目标长度，<span class="math-inline">$p_{\mathrm{LM}}$</span> 是语言头下一词分布。<span class="math-inline">$\mathcal A$</span> 是独立采样的合格训练对齐批，<span class="math-inline">$a_{im}$</span> 是隔离读取商品文本时位置 <span class="math-inline">$m$</span> 的码分布。两项各自按被监督元素平均，所以标题更长会带来更多词损失项，但不会把整项改变为另一套计量方式。同时，各辅助项的权重也并非样本数比例。标题路径影响未来词对兴趣槽和历史状态的梯度。码对齐的交叉熵会增加真实码权重行向当前物品文本状态的投影，同时按错误类别概率压低竞争行。高频商品能从行为真值反复得到类似更新，均匀取样的辅助路径则提升了低频条目得到直接反馈的机会。</p>
+<div class="math-display">$$
+\mathcal L=\mathcal L_{\mathrm{mix}}+
+\lambda_{\mathrm{bal}}\mathcal L_{\mathrm{bal}}+
+\lambda_{\mathrm{title}}\mathcal L_{\mathrm{title}}+
+\lambda_{\mathrm{align}}\mathcal L_{\mathrm{align}}.
+$$
+</div>
+<p>符号解释：三个 <span class="math-inline">$\lambda$</span> 控制均衡、标题和码对齐损失相对推荐主目标的大小，默认依次为 0.05、0.3、0.3。混合和均衡只对推荐样本计算，标题监督借用推荐样本中的真实后续词，码对齐独立抽样。该目标能连通阅读状态和共享头却不强制两种用途一致。权重过大时权重行可能更擅长静态文字分类，同时弱化对行为历史所预测商品的区分。消融里对齐权重的表现有反例，需用验证集分别选择。</p>
+<h3 id="section-8">2.4 单次骨干前向与全目录排名</h3>
+<p>推理输入截在最后一个兴趣槽，没有后续标题、单品对齐提示与训练损失。将各槽分类矩阵归一化后，实现可以基于目录的整数码表查出每个物品在每个槽的整码分，等该物品的各位置求完均值才做跨槽融合。</p>
+<div class="math-display">$$
+S(i\mid x)=\log\left[\sum_{k=1}^{K}
+ \pi_k\exp\!\left(\beta_{\mathrm{eval}}s_k(i\mid x)\right)\right].
+$$
+</div>
+<p>符号解释：<span class="math-inline">$S$</span> 是最终商品分，<span class="math-inline">$s_k$</span> 是前面定义的整码分，<span class="math-inline">$\pi_k$</span> 沿用均匀先验，<span class="math-inline">$\beta_{\mathrm{eval}}&gt;0$</span> 可在验证集单独选择。给全部候选同时除以同一个正标量不会改变排位，论文省去了这一因子。一般情形下这是目录排序分而非业务点击或转化概率。精确指每个合法目录行依此评分，再全排序与固定平分处理；相同整码的两件商品仍同分。若后续用图索引获取候选，索引近似带来的漏召和排序网络分数与论文这一全遍历设置应分开计量。</p>
+<p>除底座计算外，分类头开销随 <span class="math-inline">$KMVD$</span> 增长，目录查表和聚合开销随 <span class="math-inline">$NKM$</span> 增长，全量排序还依赖 <span class="math-inline">$N\log N$</span>。这里 <span class="math-inline">$D$</span> 是读出隐维，<span class="math-inline">$N$</span> 是目录大小。增大码长不增加底座前向次数，却会增加分类、内存访问和候选位置累加。论文的静态索引例子以一百万商品、每商品 32 字节计算为 32 MB，若改为保存每物品 512 维 FP16 是 1,024 MB。二者比较的是目录表示的理论主体存储。进程峰值显存还含底座权重、缓存、排序工作区等，不能用这两个数字推导整机显存节约。推理若被 CPU 打包、历史标题或传输占满，也无法只通过减轻目录体量获得相同倍数加速。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 同目录协议下的主比较</h3>
+<p>论文使用 Amazon Reviews 2014 的 5-core Toys and Games、Beauty 和 Sports and Outdoors。对应用户数为 19,412、22,363、35,598，物品数为 11,924、12,101、18,357。每个用户最后一个交互进测试，倒数第二个进验证，历史从更早交互构造训练的前缀与真值对。测试时此前的验证事件已发生，因此可进入测试历史。模型取最近最多 20 个事件，保留重复，并在包括已访问物品的目录上评分。三个方法都使用同一批内容向量作为编码输入，向量由商品标题、价格、品牌、属性、类目路径和描述的可用字段产生。RPG 在后续采取白化 PCA、领域各自的码长和过去 SID 输入，LAMP 用无白化 PCA、OPQ32 和标题序列。MiniOneRec-SFT-AR 则与 LAMP 同为 Qwen3-0.6B-Base，使用三组 RQ-VAE 码本、特定碰撞处理和受约束 beam。</p>
+<figure><img alt="Table 1：跨域的全目录推荐质量和单请求时延" loading="lazy" src="../assets/images/lamp-multi-intent-parallel-decoding/3.jpg"/></figure>
+<p>Table 1 的上半是 RPG 论文的原协议表，下半才是 LAMP、RPG 和 MiniOneRec-SFT-AR 在统一目录及请求上的复跑。列分别是三域的 Recall 与 NDCG，各取 5 和 10，并显示为原值乘以 100。下半的均值和样本标准差来自三个种子分别选出的验证最优检查点。LAMP 的 NDCG@10 是 6.490、5.782、3.357，RPG 是 4.998、4.625、2.585，故绝对差是 1.492、1.157、0.772 个表中点，换相对值分别为 29.86%、25.04%、29.85%。Recall@10 同时从 9.020、8.024、4.463 到 10.602、9.499、5.814，说明改善不只表现为把原本已进入 Top-10 的目标移向前排。上半的公开 TIGER 与 HSTU 数值只能帮助读者认识早期基线，不据此计算相对增益。复跑的 RPG 共享目录和向量输入，但历史为 SID、PCA 和码长也与 LAMP 不同，结果属于整体方案比较。</p>
+<p>同表内 MiniOneRec-SFT-AR 的 NDCG@10 是 2.848、2.953、1.774，比较增益为 127.92%、95.80%、89.17%，同底座只排除了底座型号差异，两个训练目标、历史编码和检索方法仍是成套的。这里的 MiniOneRec 只跑 SFT 的自回归阶段，也未评价完整强化学习系统。其破碰撞处理后唯一 ID 比例超过 99.8%，但 beam 的前缀保留是另一道漏斗，不能用唯一比例说明它等价全目录评分。表最底端是 seed 42、单请求且独占 RTX 6000D 的 p95。计时由 CPU 合并已经分过词的历史开始，到 CPU 拿到 Top-10 结束，包含设备传输、骨干与检索。三域由 107.76、104.93、244.34 ms 分别降至 22.97、21.47、20.52 ms。Sports 的 AR beam 为 100，其它两域为 20，源于各自验证集选择，故 Sports 最大倍数相当程度受基线路径和参数影响。线上分词、网关、并发排队、实时目录和服务缓存均不在这一计时声明中。</p>
+<p>在只有一个留出真值的协议里，Recall 衡量能否找回当次目标，NDCG 在命中时再按位置折扣。表中的绝对差远小于数十个百分点的相对读法，两类指标也不直接衡量每个用户有多少种可被满足的兴趣。这一点决定了后面即便观察到预测槽差异，也只能说表里单真值排序变好，不能从本实验推出首屏更丰富或长期消费变好。对真实部署，检测数据是否允许重复商品会改变候选条件。若业务明确定义排除已播放或已购买，必须重新评估真值可达性和所有模型的口径。</p>
+<h3 id="section-11">3.2 匹配控制与分词器敏感性</h3>
+<p>作者在相同 OPQ32 及底座下交叉比较语言辅助目标和读出数量，再固定四槽的大结构和推理公式替换训练损失。该对比有助于定位主表中无法拆开的影响。此组实验固定种子 42，并统一相应混合试验中的评分尺度，统计区间由请求配对重采样构造。</p>
+<figure><img alt="Table 2：语言辅助任务、多槽损失与分词器消融" loading="lazy" src="../assets/images/lamp-multi-intent-parallel-decoding/4.jpg"/></figure>
+<p>Table 2a 的列依次是没有辅助目标的一槽与四槽、四槽只用一个辅助目标、双辅助的一槽与四槽，以及两组四槽增益的差。Beauty 中无辅助的 4.888 到 4.863 略降 0.025 点，双辅助从 5.025 到 5.809 上升 0.784 点，差分为 0.809 点，请求配对 95% 区间为 0.568 到 1.047。Toys 和 Sports 分别得到 0.418 和 0.601 点，区间也在零以上。这个计算保留了同一请求下四个模型的预测，并不是在不同种子间估计训练波动。无辅助的一槽读出来自最后一个提示状态，而有辅助的一槽追加了学习向量，两组一槽构造不完全相同，交互差分要带这个条件解释。只开静态商品对齐时，三个域四槽达到 6.388、5.604、3.234，高于只开下一标题的 5.888、5.193、3.158；同时开放两项还能上升，说明两路在这组配置下各有贡献。</p>
+<p>Table 2b 把 Toys 的最后槽 CE、四槽等权 CE 和按真值责任分配的混合损失放在同一个推理规则下。四槽等权为 5.703，只给末槽监督为 5.823，混合为 6.535，分别相差 0.832 和 0.712 点。这条比较比直接拿两个不同码本或不同底座的系统结果更接近隔离损失效应。补充测量中，Beauty 和 Sports 槽间 Top-10 平均重叠由 13.9% 降到 8.1%、由 20.2% 降到 8.9%。跨位置与槽对汇总的 Jensen–Shannon 散度上升，有效槽数接近 4，说明对齐后四槽整体被使用且输出不同。重叠降低并不能让任意一槽被解释成用户的人格、稳定类目或长短期兴趣。</p>
+<p>Table 2c 改变目录编码。Toys 的四位残差码上 LAMP 为 4.992，OPQ32 是 6.535，原向量构造的 SimHash 是 6.413，经 PCA 的 SimHash 是 6.614。SimHash 用随机超平面生成位，再每八位装成一个码字，不训练码本中心，但后面的推荐器仍训练。论文报告短残差码的碰撞商品占比 9.05%，几个 32 位方案约 0.10% 到 0.16%。同四位残差码、同标题历史、同底座的 RQ4-AR 对照为 3.526，较好隔离了码表和输入，但同时包含 beam 近似与混合模型损失差异。由这些行可以判断算法适用不止一种码表，尚不能把 6.614 对 6.535 当作在任何工业目录中选 SimHash 的依据。</p>
+<h3 id="section-12">3.3 长尾监督和超参数</h3>
+<p>Figure 3 先问文本到码监督把改善集中到哪些物品上，再问代码长度和训练配置如何变化。这两个问题相互关联。短码表若导致大桶碰撞，尾部物品即使自己的文字可辨，在相同整码的多个候选间也无法拿到不同分。反过来，码位更多但训练只从频率稀疏的历史抽监督，有效容量未必能利用。</p>
+<figure><img alt="Figure 3：尾部商品、目录码长与训练容量" loading="lazy" src="../assets/images/lamp-multi-intent-parallel-decoding/5.jpg"/></figure>
+<p>Figure 3a 的横轴按目标训练互动数分为 1–5、6–20 和 21 次以上，纵轴是固定四槽加标题监督后，再追加物品文本对齐所得到的 NDCG@10 绝对增加，单位依然乘以 100。最少互动桶约占三域测试请求的 27%–31%，Toys、Beauty、Sports 的绝对收益为 1.211、0.865、0.383 点，配对区间分别为 0.926 到 1.523、0.652 到 1.079、0.271 到 0.501。按原水平换为相对提升为 37.5%、50.1%、71.8%，此时 Sports 的相对增幅最大，绝对增加最小。Toys 在低频从 3.229 到 4.440，中频和高频的绝对差收窄。Beauty 的 21 次以上桶仍有 0.495 点；Sports 的同桶仅 0.095 点，图中所示误差线覆盖零。在低频桶每件商品已至少有一次互动，这张图没有观察零交互新品。</p>
+<p>Figure 3b 左轴给 Toys 准确率，右轴对数刻度给发生碰撞的商品比例。图中 OPQ 从 4 位开始时准确率 2.944、碰撞 48.99%，最大的桶有 56 件。到 16 位时准确率 6.181、碰撞 1.02%。32 位时 11,924 件商品占据 11,911 个不同元组，准确率 6.535；64 位多出五个元组，准确率增加 0.094 点到 6.629。码长翻倍不需要重复跑底座，但位置头与目录查表工作量随之增加。四位 RQ 作为另一种编码标在独立菱形，4.992 这个值不应读成同 OPQ 曲线上的另一个数据点。与四位 OPQ 的横向差异也表明离散方式足以显著改变有限码长时的可分性。</p>
+<p>Figure 3c 的上图在 1、2、4、8 槽比较下，Toys 指标为 5.664、6.320、6.535、6.436。加槽带来更大组合容量，同时每个训练真值的总责任仍为一，分给各槽以后可能更稀。下图一次改一个辅助系数，零权重表示只移掉对应辅助目标、另一项仍为 0.3。对齐权重 0.1 时为 6.563，0.3 时为 6.535，提高至 0.6、1.0 后降为 6.254、6.245。作者仍将 0.3 作为默认，图中圈出的设置不是每条曲线的单域最优。固定检查点在六个测试推理尺度上的 NDCG@10 变化小于 0.06 点；这一结论只覆盖测试的尺度与已有权重，不能说明训练责任的温度不重要。</p>
+<h3 id="section-13">3.4 编码、目录扫描和批量服务</h3>
+<p>服务试验要区分骨干参数、相同历史下需要打分的目录行数，以及如何跨请求组成 batch。前两者的控制都用单请求，最后一项改批规模，在硬件和实现固定的条件下测实际吞吐和峰值保留显存。</p>
+<figure><img alt="Figure 4：底座和重采样目录的扩展成本" loading="lazy" src="../assets/images/lamp-multi-intent-parallel-decoding/6.jpg"/></figure>
+<p>Figure 4a 左上是 Toys 的 NDCG@10，左下是单请求 p95。LAMP 由 0.6B 到 1.7B 到 4B 得分约 6.54、6.60、6.78，p95 由 23.0 到 25.3 再到 39.5 ms。RQ4-AR 在相同底座量级的两个已调优点使用四位残差码和宽度 50，延迟 121.6 和 131.2 ms，分别对应 5.29 倍与 5.19 倍差。4B 菱形标记的 254.5 ms 来自未调优任务头的合法前缀微基准，不能与左上准确率拼出一个 4B AR 精度点。正文另报告训练后的 1.7B AR beam 从 20 到 100 时 p95 由 94.5 升至 216.9 ms，只换得 0.009 个 NDCG 表中点。这个量级在已选设置附近反映了束宽扫描的边际收益，与换 tokenizer 或增大底座要分开。</p>
+<p>Figure 4b 使用 128 个固定 Sports 提示，将 18,357 个真实商品的码重采样放大目录。全排序的端到端 p95 从 22.07 升到 23.99 ms，峰值保留显存从 3.21 增到 3.86 GiB，骨干 p95 稳定在约 21.7 ms。右侧分段图用对数横纵读数显示在百万目录时 SID 与混合计分的 p95 约 2.03 ms、排序约 0.15 ms。两段 p95 可用于量级比较，单段尾分位可分别落在不同请求上，不能严格加总成端到端分位。一次重采样仍使用同域、相同基底的内容与码，测到了多扫目录行以后的实现成本，未产生百万个新物品的语义或交互。超出百万目录时仍需结合目录更新、过滤及请求历史长度探索瓶颈转移，论文没有把这一伸缩曲线外插到库存热更和多机分片。</p>
+<figure><img alt="Table 3：批量吞吐、显存和训练墙钟" loading="lazy" src="../assets/images/lamp-multi-intent-parallel-decoding/7.jpg"/></figure>
+<p>Table 3a 比较相同 Qwen3-0.6B 底座、不同组件配置，在 RTX 6000D 上报告每秒请求和峰值保留 GiB。以 Toys 为例，batch 8 的 LAMP 为 295.82 req/s 和 3.37 GiB，AR 为 18.37 req/s 和 6.65 GiB。batch 32 时 LAMP 约 299.74 req/s，增加很少，AR 则下降到 16.34 req/s、24.89 GiB。Beauty 与 Sports 的 LAMP 在 batch 32 都慢于各自 batch 8 的请求吞吐，提示固定 batch 增大也有实现或计算瓶颈。Sports 的 AR 在 batch 8 已达 30.84 GiB、仅 3.50 req/s，LAMP 为 274.10 req/s，约 78.3 倍。batch 32 基线 OOM，此处没有可比较的有限倍数。与此同时，Toys 与 Beauty 在 batch 1 的 AR 显存分别只有 1.80、1.79 GiB，低于 LAMP 的 3.17、3.23 GiB。加速比不能推导“所有服务配置的显存更低”。表的吞吐也不含到达引起的队列时间，在线 P95 和吞吐应共同压测。</p>
+<p>Table 3b 报告训练墙钟，LAMP 三域约 112、161、192 分钟，AR 为 371、353、467 分钟，表中为 3.3、2.2、2.4 倍差。论文正文说明 LAMP 的优化器步数约为 AR 的 2.9 倍，且验证监控花不到一分钟，beam 验证需 33–44 分钟。两架构和两种目的的单位训练计算都不相等，表注的覆盖也略不同。LAMP 时间包含验证监控，AR 计到最后一次检查点写完。能够报告这两套训练作业在固定硬件上的配置级差距，不能把整个倍数解释成优化器单步、底座训练算子或纯验证同一环节的效率收益。</p>
+<p>以这些曲线做资源预算时，要同时记录验证和推理计时包含的组件。LAMP 训练使用 AdamW，Qwen3 与新参数的峰值学习率分别为十万分之五和万分之五，每更新一批用 128 个推荐样本及 16 个码对齐样本。表中这个混合配置和各域 AR 停止点是现有观察的前提。实际加压若选择小请求批，LAMP 在 Toys 的显存反例更可能决定单机副本数；若选择大请求批，AR 会让显存主要花在同请求的存活前缀，动态批又会受个别长路径拖住。合理的服务对照应以相同策略核对请求吞吐、保留显存和可达精度，再对比同吞吐下的队尾和成本。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 多兴趣和目录分辨率是两条不同的设计轴</h3>
+<p>LAMP 最可复用的做法是把兴趣混合放在商品整码之后。这样各槽可将历史支持的不同属性保留在同一条解释中，再在商品级合并。软责任进一步把真值的每个码位绑定到相同的槽更新系数，使已有共同解释比逐位置选胜者更容易巩固。把静态标题与类目映到共用分类头，配上对下一标题的历史监督，给行为稀疏的商品增加了学习编码的入口。工程上应先问当前模型主要漏在离散目录不可分、前缀预算不足、候选扫描成本还是槽内错配，再决定加码位、多槽或加文本监督。若目录冲突是主瓶颈，复制兴趣槽不会让拥有完整同码的商品得到不同得分。</p>
+<h3 id="section-16">4.2 局限与验证顺序</h3>
+<ol>
+<li><strong>公开数据只覆盖三个 Amazon Reviews 2014 商品域。</strong> 每用户按时间留一只观察一个真值，在全目录保留复购。5-core 样本、静态标题与充分内容字段都和新用户、弱文本视频、广告强规则或滚动目录不同。本文未给在线实验，无法从 NDCG 换算收益或用户体验。</li>
+<li><strong>主表的多组件同时变化。</strong> 同骨干 AR 参照是 MiniOneRec 的监督阶段，持有不同编码、历史表示与约束解码。RPG 多项配置也不等于 LAMP。读出损失的隔离证据来自单种子小结，按请求配对的区间对训练随机性无承诺。四槽数值差不能直接解释自然兴趣的种类或数量。</li>
+<li><strong>文本监督与冻结语义码都有边界。</strong> 相同提示对应多个代码的物品会被过滤，对齐对象为训练可见商品；文本质量和描述冲突可能限制收益。当单个标题最多 16 个词元时，语义相近但实际商品属性不同的候选仍可能难区分。新商品零交互效果未经检验。</li>
+<li><strong>服务伸缩结果依赖单卡、实现及目录构造。</strong> 百万行通过重采样扩充，支持延迟和显存读数。真实新物品目录可能改变码分布、缓存命中、分片跨节点流量和过滤位置。没有到达队列与吞吐时延联合曲线时，单请求 p95 不能用来承诺线上 SLA。</li>
+<li><strong>较强的离线头分数也未校准为下游业务价值。</strong> 模型的温度池化分面向下一物品排名。若精排直接拿分做多路融合，应先比较分桶校准、重复项去重、候选多样性与曝光约束造成的排序转换。</li>
+</ol>
+<p>复现应先锁定相同冻结 SID、标题历史、真值和目录，运行单槽、四槽等权、四槽混合、混合加双辅助，同时按多种子复核 Top-10 重叠、槽责任熵及低频桶的绝对增量。之后建立真正未见商品测试桶，分开对齐监督覆盖与零互动泛化。第三步再用实际线上规模和相同到达曲线压测，分段记录标题编码、目录查分、Top-K、过滤与队列尾延迟。若改用短名单，可固定该短名单重跑多槽打分，再相对精确全目录量化候选损失，从而确认节约的资源没有压掉目标物品。这样能把长码、语言监督与精确遍历各自的效果保留在可验证的实验上。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
