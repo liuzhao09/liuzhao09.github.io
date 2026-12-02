@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>Moira：面向异质广告流量的场景建模与分档扩容 | liuzhao09</title>
+<meta content="MoMixer 将场景特征注入多维 token mix，广告位按请求和价值分档；表 III 核对推理资源，表 IV 核对 12 天线上 GMV 与分档贡献。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / moira-scenario-value-ad-ranking</p><h1 class="paper-title">Moira：面向异质广告流量的场景建模与分档扩容</h1><p class="paper-dek">MoMixer 将场景特征注入多维 token mix，广告位按请求和价值分档；表 III 核对推理资源，表 IV 核对 12 天线上 GMV 与分档贡献。</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">多任务排序</span><span class="tag">分档推理</span><span class="tag">2026-12-03</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>腾讯</dd></div><div><dt>记录日期</dt><dd>2026-12-03</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 广告位定义了流量的异质性</a>
+<a class="toc-l2" href="#section-3">1.2 为什么增大网络不一定增加场景分辨率</a>
+<a class="toc-l2" href="#section-4">1.3 预算约束与收益的统计起点</a>
+<a class="toc-l1" href="#section-5">2. 方法</a>
+<a class="toc-l2" href="#section-6">2.1 商业价值分档与双分支训练</a>
+<a class="toc-l2" href="#section-7">2.2 MoMixer 的场景感知门控与混合</a>
+<a class="toc-l1" href="#section-8">3. 实验结果</a>
+<a class="toc-l2" href="#section-9">3.1 数据、任务及统计尺度</a>
+<a class="toc-l2" href="#section-10">3.2 等算量比较与扩大模型</a>
+<a class="toc-l2" href="#section-11">3.3 三项组件消融与共享嵌入</a>
+<a class="toc-l2" href="#section-12">3.4 扩大模型与有效秩</a>
+<a class="toc-l2" href="#section-13">3.5 请求占比与推理资源</a>
+<a class="toc-l2" href="#section-14">3.6 十二天线上实验</a>
+<a class="toc-l1" href="#section-15">4. 总结</a>
+<a class="toc-l2" href="#section-16">4.1 架构、训练和路由的取舍</a>
+<a class="toc-l2" href="#section-17">4.2 实证局限</a>
+<a class="toc-l2" href="#section-18">4.3 后续验证</a></nav><article class="article markdown-body"><h1>Moira：面向异质广告流量的场景建模与分档扩容</h1>
+<p>腾讯的 Cuiwen Che、Wangbin Sun、Xiaolong Zhai 等研究者在《Scenario- and Value-Aware Model Scaling for Ad Ranking on Heterogeneous Traffic》中给出了广告精排容量分配的两层设计。MoMixer 通过输入门控、稀疏 token 重组和逐层场景前缀保留广告场景信息。Moira 在其上共同训练大小两个模型，线上按广告位近期价值选择推理分支。该预印本于北京时间 2026 年 12 月 1 日提交，独立作者项目或代码未核验。 <a href="https://arxiv.org/abs/2612.00834">arXiv:2612.00834</a></p>
+<p><strong style="color:#c2410c">广告位覆盖不同平台、场景与媒体，流量规模、用户行为和商业价值并不均匀。全量请求使用同样的大模型会让推理开销随所有请求增长，而增量收入集中在少数广告位。场景特征在常规 token 混合中也容易被高覆盖特征压过，使扩大模型的准确性收益受限。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 广告位定义了流量的异质性</h3>
+<p>PCAD 的问题发生在广告排序阶段。对每个待评估的用户与广告组合，排序模型读取稀疏类别 ID、数值特征和用户行为序列等输入，预测广告响应后的转化。激活、预约与下单发生在不同产品和交互路径上，因此相同的输入字段可以对应不同强度的预测证据。论文给出的模型起点把输入映射到共同维度再拼接，由一次前向同时给出多个目标的预测。传统小模型在所有广告位运行一套计算。如果扩大骨干后继续沿用统一服务策略，计算开销会随请求总量增长，高价值流量能否带来的收益决定增量开销能否回收。场景信息进入模型的形式则决定这些额外参数能否学习到不同位置的转化规律。论文需要同时处理机队资源分配与骨干表示设计。</p>
+<figure><img alt="Figure 1 广告位构成与请求异质性" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/1.jpg"/></figure>
+<p>Figure 1 从下往上画出三个维度。平台的入口差异包括触屏、鼠标和电视遥控。广告场景决定广告怎样出现，开屏、内容中插和信息流分别影响看到广告前的用户状态和可执行的操作。媒体按新闻、音乐、社交举例，说明相同交互形式仍然可以处在不同内容分布中。三轴交叉形成一万多个广告位，位是请求和曝光的最小组织单元，也是论文汇总收入、请求量乃至价值标签的基本单元。该图说明划分方式和样本异质性的来源，并未给出每个格子的流量占比、转化率或加入模型后的增量收益。广告位所在产品、位置和交互路径都可以在服务入口从请求元数据读取，因此作者能在调用排序模型前确定分档。相比先对候选计算表示、再逐候选动态分配模型的设计，这一路线可复用广告位元数据，减少路由对候选计算的依赖。它也把决策粒度限定在广告位。同一广告位里价差大、用户意图变化剧烈的请求仍可能进入同一个推理分支。图中的少数示意格子也不能用来推断哪些具体业务被路由给大模型。</p>
+<p>一个广告位同时承担三种统计工作。训练样本通过广告位 ID 让骨干区分场景。离线和线上指标按广告或广告位等不同观察单位聚合，需要保留对应分母。服务路由将阈值作用在过去请求及营收形成的标签上，落到实际请求时每条请求只获得其中一套模型的预测。三种口径之间有可解释联系，却不能互相替代。广告级 GAUC 改善可以发生在低价值位置，也可以只集中在某个大媒体。即使总体 AUC 变化接近，一个广告位的候选相对顺序改变和多个广告位的得分分布整体漂移，也可能给竞价或资源预算带来完全不同的结果。作者用任务 AUC、广告级 GAUC、分档 AUC、分档 GMV 和单机 QPS 分别衡量这些尺度上的变化。</p>
+<h3 id="section-3">1.2 为什么增大网络不一定增加场景分辨率</h3>
+<p>宽模型通常通过扩 token 数、增加每 token 的宽度或堆叠更多交互块获得容量。论文把 RankMixer 类方案视为能在 GPU 上并行扩容的基础，token 重组和每 token 独立 FFN 能支持高吞吐的稠密计算。问题出在场景信号通常作为普通特征一次性送入。稀有位置的 ID 或该位置特有的行为特征与高覆盖类别、序列及数值特征共存于输入，进入 token 之后再经过多层反复重组。某个位置独有的信号只在少量样本有效，但对应的前馈参数会经历大量由其他字段驱动的更新。因此在固定的位置定义下增大参数，也可能继续提升对常见特征的拟合，场景条件化的边际收益却增长缓慢。论文的这一解释来自动机与结构分析，实验用消融和有效秩间接支持它。文章没有逐特征梯度、逐位置参数利用率或随训练步数演化的证据，低覆盖信号被压过的机制需要结合这些更直接的量验证。</p>
+<p>MTL 的相关研究给过几类解决方式。专家网络可以按任务或场景路由不同共享分支。条件门控可以在输入或隐藏层缩放特征。层层插入交叉注意力也可以显式读取场景和任务 token。MoMixer 的取舍是沿用 token 混合骨干，在输入映射前调节原特征幅度，并让每个块从专门的场景表重新补充一部分 token 通道。这个结构让输入处的场景信号和层内的场景信号走不同参数路径。它仍保留按 token 独立的前馈线性层和固定宽度的稠密计算，因而适用于论文关心的批量执行。新引入的场景表和采样操作依然会增加访问和组装环节，作者的“可忽略开销”应随后端批处理、融合情况和具体表布局核验。仅从算子形式看不出实际瓶颈是查表、固定索引读取还是前馈矩阵乘。</p>
+<h3 id="section-4">1.3 预算约束与收益的统计起点</h3>
+<p>摘要说约两成请求对应八成以上收入。可比的统计单位是把广告位按历史每请求价值排序以后所累计的请求与收入，两成指请求的比例。一个请求量大的位置可能贡献较高的总收入，同时单位请求价值偏低。排序按每请求收入能在给定流量预算下优先覆盖历史货币化效率高的广告位，但价值高的广告位从大模型获益多少仍须实测。若两类位置的基线成熟度、流量峰值、候选规模和曝光计费方式不同，收入分布所提示的容量选择可能与真正的模型增量最优策略有差距。论文把价值分档作为覆盖收益和服务可维护性的折中，动机和未来工作都给增量路由保留了空间。</p>
+<p>工程上可以把它读成两个先后可测的假设。第一，沿用同一训练分布和骨干时，给部分请求更大的模型能以更小的系统总预算取得可观的线上收益。第二，在固定或相近前向 FLOPs 时，注入场景表示比普通混合获得更好的转化排序。前一个要求检查高、中、低价值切面，明确比较的是单位请求出价、成交金额还是系统总收益，还需观察跨分档的校准和切换。后一个可用同输入、同数据、同类优化器的骨干对照先验证，再判断模型规模曲线是否变化。文章没有把外部候选生成和竞价策略改造成可训练系统，因此最清晰的实证单位始终是 PCAD 的既有广告排序服务与它的请求分布。</p>
+<h2 id="section-5">2. 方法</h2>
+<h3 id="section-6">2.1 商业价值分档与双分支训练</h3>
+<p>文章先在预备定义给出服务扩容回报，接着把其落在广告位的价值分档。单请求输入始于 <span class="math-inline">$F$</span> 个异质特征，每个特征表示为 <span class="math-inline">$d$</span> 维的 <span class="math-inline">$e_i$</span>，拼接成 <span class="math-inline">$e=[e_1;\ldots;e_F]$</span>，输入维度为 <span class="math-inline">$d_{\mathrm{in}}=Fd$</span>。预测函数 <span class="math-inline">$f_\theta(e)$</span> 对各优化目标输出 CVR 分数。扩容讨论在广告位集合上把预测改善转成可观测的业务与成本变化，用绝对增量的总和形成下式。</p>
+<div class="math-display">$$
+\mathrm{ROI}=\frac{\sum_{s\in\mathcal S} R_s\Delta r_s}{\sum_{s\in\mathcal S} C_s\Delta c_s}.
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$\mathcal S$</span> 是广告位集合，<span class="math-inline">$s$</span> 表示其中一个位置，<span class="math-inline">$R_s$</span> 和 <span class="math-inline">$C_s$</span> 是位置收入和推理成本的基线尺度。<span class="math-inline">$\Delta r_s$</span> 与 <span class="math-inline">$\Delta c_s$</span> 是扩容后相对于原有系统的收入和成本变化。相乘得到每个位置的绝对增量，再加总。分母越接近零，拆分成本口径越重要。这个比率解释了为何在所有流量上扩大容量可能有低回报。它是容量决策的目标口径，文章未把未来增量收入直接作为训练中的监督目标，也没有披露逐广告位 ROI 表供反推分档优先级。</p>
+<p>真正路由只需定期维护每个广告位价值。实验使用 30 日窗口，每日增量更新一次。把广告位按价值从高到低排列，累计它们的请求份额，选择覆盖约两成请求的广告位作为高价值档。其余被纳入分档的请求使用轻量分支。基于离散广告位的排序，现实流量的日期漂移和排名临界位置都会影响覆盖精度，论文没有说明跨过预算阈值时如何处理整个位、相同价值的并列位置或刚上线的新位置。</p>
+<div class="math-display">$$
+v_s=\frac{R_s}{Q_s}.
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$v_s$</span> 表示窗口内位置的每请求平均收入。此处 <span class="math-inline">$R_s$</span> 是过去 <span class="math-inline">$n$</span> 天的收入合计，<span class="math-inline">$Q_s$</span> 是同一窗口下的请求合计，实验取 <span class="math-inline">$n=30$</span>。高价值标签基于其排序和按请求数累计的覆盖比例产生。收入定义与 ROI 式的量保持可联系，但定义 <span class="math-inline">$v_s$</span> 时未乘以扩容收益率。大模型给谁可能带来最大增量仍是另一个估计问题。用 30 日统计换取稳定性时，广告活动突变和产品供给改变的响应速度会受到窗口长度影响。</p>
+<figure><img alt="Figure 2 价值分档路由、共享嵌入与双分支" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/2.jpg"/></figure>
+<p>Figure 2 可以分别从训练和请求流两个方向读。左侧训练样本首先经过同一个共享特征表，再送入 100M full 和 35M lite。虚线标注梯度回传，两个分支都通过各自前向所产生的训练信号更新公共查表参数。联合图里的分支复杂度允许不同，作者给出的缩小手段是减小 token 宽度或 token 数。作者让两个分支看到全量样本，原因是广告位类别会随日期重算。当一个昨日进入 lite 的位置今日切到 full 时，full 在训练中已经见过这类位置的样本。单独使用某个收益切面训各自分支，会把分布差异写入训练集，切换时需要承担额外的估计偏移。全量训练只能缓和基于分档造成的训练与服务差异，文章未测过某个广告位切换模型时的预估校准跳变。右侧按位置标记 high 或 low 的请求流经 Router 后只进入对应分支。两个分支从同一份训练计算图导出，部署在独立集群，共用嵌入服务。服务侧可独立给每支调整实例数，运行时仍要保持两个分支与嵌入服务的特征契约、维度、参数生效版本和回滚相容。图只画出两个推理图之间的静态流向，没有展示同步手段或高价值集群异常时的降级路径。</p>
+<p>双分支共同更新嵌入有两个后果。共享查表的收益在于降低重复存储和查询，业务样本共同支持低覆盖特征学习。代价是 full 和 lite 在同一字段上的需求可能冲突，轻量分支性能并不自动等量继承更大模型。作者在实验里显式停止 lite 对共享表的梯度，看到 lite AUC 下降，说明轻量分支受益于自己的训练反馈。另一个有价值的区分是论文尚未提供蒸馏损失或两个分支间的一致性约束，结构相似和共享向量不代表二者输出概率在每个切面已校准。预测线上核验时应保留两个分支各自的校准误差、广告主约束、候选行为和跨日流量切换各自的观测单位。</p>
+<h3 id="section-7">2.2 MoMixer 的场景感知门控与混合</h3>
+<p>MoMixer 接收和基础排序模型相同类型的拼接特征向量。作者增加两套只处理场景字段的 embedding，一套形成输入门控 <span class="math-inline">$e_g$</span>，另一套形成 block 的场景前缀 <span class="math-inline">$e_p$</span>。这两套读取场景、所处广告位标识和场景内行为字段，底层可以使用和基础特征相同的字段标识，但语义和参数表独立。图中从特征向量到 task towers 的垂直过程，对应一次门控 tokenization、堆叠 block 和末端读出的三个阶段。</p>
+<figure><img alt="Figure 3 MoMixer 总体架构" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/3.jpg"/></figure>
+<p>Figure 3 底部实线显示场景门控乘到原始输入向量后进行切段与投影。右下角从相同场景特征分叉到 <span class="math-inline">$e_g$</span> 和 <span class="math-inline">$e_p$</span> 两个表。<span class="math-inline">$e_g$</span> 的输出只驱动输入处的 gate，<span class="math-inline">$e_p$</span> 的输出独立上行到各层前缀，因而能够跨过上一层混合结果重新给场景留通道。中间的 Sparse Token Mixing 用同一请求中已有 token 的分量组合出新的 token 表示，采样位置在初始化时生成。在图示中原先同色成分进入不同 token，体现作者希望降低强字段集中于少数通道后在同一 FFN 中主导更新。下一框把前缀与混合结果拼接，使可能在混合时变弱的场景信息再次出现在每个 token。第一处 Add &amp; Norm 将拼接结果同块输入残差连接，第二处在各 token 自己的 FFN 后再次做残差归一化。块堆叠完对 token 求均值，各任务头读取同一个汇聚表示。门控作用在输入上，前缀作用在各 block 的内容上，这两个通路应分别核查。虚线展示重复堆叠和残差位置，它们没有跨样本注意力，也不构成多个广告候选的联合排序。服务分支用自身宽度和深度对每条候选保留这些运算，没有把 full 的某段输出交给 lite 重用。训练图的共享嵌入梯度与图中的单分支 block 数据流分别对应 Figure 2 和 Figure 3。</p>
+<p><strong>场景感知 tokenization</strong> 先使用两层线性变换与非线性，将较低维的场景向量变成原始拼接特征等宽的缩放向量，再逐维重标定。切段后的每个 token 使用独立线性投影，保持固定宽度，让后续层的维度和块数成为可控扩展轴。</p>
+<div class="math-display">$$
+\delta=\gamma\,\operatorname{Sigmoid}\!\left(\operatorname{ReLU}(e_gW_1)W_2\right),\qquad
+e^\prime=\delta\odot e .
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$e_g\in\mathbb R^{kd}$</span> 来自 <span class="math-inline">$k$</span> 个场景特征的独立嵌入拼接，<span class="math-inline">$W_1$</span> 与 <span class="math-inline">$W_2$</span> 的形状分别为 <span class="math-inline">$kd\times h$</span> 和 <span class="math-inline">$h\times d_{\mathrm{in}}$</span>，<span class="math-inline">$h$</span> 是门控隐藏维度。<span class="math-inline">$\gamma$</span> 取 2.0，令 sigmoid 输出接近中点时缩放接近 1，并令缩放因子位于 0 和 2 之间。<span class="math-inline">$\odot$</span> 是逐元素乘，<span class="math-inline">$e$</span> 和 <span class="math-inline">$e^\prime$</span> 分别是门控前后的全量输入。门控改写的是原始字段各维贡献，训练在转化目标反馈下调整门控和查表参数，线上同样按场景生产该向量。若线上缺失某些场景字段，门控仍会经过缺失值的处理路径，这一路径是否稳定取决于特征契约和缺失样本覆盖，论文没有给该切片结果。</p>
+<div class="math-display">$$
+x_t=\operatorname{Proj}_t(e_t^\prime),\quad t=1,\ldots,T .
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$T$</span> 是 token 数，<span class="math-inline">$e_t^\prime$</span> 是把 <span class="math-inline">$e^\prime$</span> 沿特征拼接维度等分得到的第 <span class="math-inline">$t$</span> 段，<span class="math-inline">$\operatorname{Proj}_t$</span> 是该段的线性投影，<span class="math-inline">$x_t\in\mathbb R^D$</span>，<span class="math-inline">$D$</span> 是 token 宽度。重标定发生在段到 token 的投影之前，因此同一输入维度关系可以随场景变化。扩大 <span class="math-inline">$T$</span> 改变段数和 token 数，扩大 <span class="math-inline">$D$</span> 改变每个 token 的表达容量。这里的 token 是排序特征的中间向量，来源为同一候选的字段拼接。</p>
+<p><strong>稀疏 token 混合</strong> 将当前块输入里的全部 token 展开，对每个输出 token 读取预先确定的索引。索引在一个输出 token 内无放回采样，各输出 token 的索引分别生成，允许两个 token 读取同一输入分量。采样既不依赖当前广告内容，也不在每次推理重抽，索引表成为训练和导出必须保持的模型状态。它用硬连边控制混合后的分量接触哪些 FFN 参数，目标是让一类覆盖广的特征不集中支配一组共同参数，也减小模型扩展后继续强化原有共现结构的可能性。</p>
+<div class="math-display">$$
+x=[x_1;\ldots;x_T]\in\mathbb R^{TD},\qquad
+x^m_t=\operatorname{Sample}_t(x,D_m)\in\mathbb R^{D_m}.
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$x$</span> 是当前样本的 <span class="math-inline">$T$</span> 个 <span class="math-inline">$D$</span> 维 token 的扁平表示，<span class="math-inline">$\operatorname{Sample}_t$</span> 读出第 <span class="math-inline">$t$</span> 组固定索引对应的 <span class="math-inline">$D_m$</span> 个值，形成混合分量 <span class="math-inline">$x^m_t$</span>。该映射可以视作有重复的索引读取，加工的是当前样本内部的通道。训练梯度沿被选中位置流回上游，再与残差链路的梯度相加。静态索引消除了动态 top-K 或按请求计算注意力权重的代价。若关键场景成分恰好分配到过少路径，下一步逐层加入的前缀可以补充直接信号。文章没有披露不同索引种子下的结果分布，离线验证应确认改种子时哪些字段、哪些广告位会受到波动。</p>
+<p><strong>逐层场景前缀</strong> 用另一套场景表给每个混合 token 留 <span class="math-inline">$D_p$</span> 个通道。选定前缀索引后与 <span class="math-inline">$x_t^m$</span> 拼接，保证输入 PFFN 的宽度为原定的 <span class="math-inline">$D$</span>。场景前缀进入每个块后与来自先前层的候选状态相互作用，FFN 学到如何在一条处理流里合成通用交互特征和场景条件。这个操作把固定总宽度的一部分用于场景信息，因而 <span class="math-inline">$D_p$</span> 和 <span class="math-inline">$D_m$</span> 的比例实际控制保留条件信号与扩展跨 token 交互之间的权衡。</p>
+<div class="math-display">$$
+x^\prime_t=\operatorname{Concat}\!\left(\operatorname{Sample}_t(e_p,D_p),x^m_t\right),\qquad
+D_p+D_m=D .
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$e_p\in\mathbb R^{kd}$</span> 是前缀场景嵌入，<span class="math-inline">$D_p$</span> 是采样出的场景通道数，<span class="math-inline">$\operatorname{Concat}$</span> 沿隐藏维拼接。<span class="math-inline">$D_m$</span> 是用于混合输出的通道数，两者相加使 <span class="math-inline">$x_t^\prime$</span> 与当前 token 同宽。作者从场景位置和场景内行为构造 <span class="math-inline">$e_p$</span>，其参数表与输入门控用的 <span class="math-inline">$e_g$</span> 分开学习。固定 <span class="math-inline">$D$</span> 保持该块的 FFN 输入宽度和主要参数预算，场景表存储、索引重排与嵌入访问仍需纳入端到端负载测试。训练与推理均执行前缀拼接，部署不能在导图时候把重复的场景输入替换成某一层已经混合过的中间向量。</p>
+<div class="math-display">$$
+X\leftarrow\operatorname{LN}(X+X^\prime),\qquad
+X\leftarrow\operatorname{LN}\!\left(\operatorname{PFFN}(X)+X\right).
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$X$</span> 和 <span class="math-inline">$X^\prime$</span> 对应当前块输入和逐 token 拼接后的矩阵，<span class="math-inline">$\operatorname{LN}$</span> 是层归一化，<span class="math-inline">$\operatorname{PFFN}$</span> 为 per-token FFN。先把条件化的混合结果回加原输入，再对每个 token 走自身 FFN 并加残差，两次归一化都在残差加和之后。重复 <span class="math-inline">$L$</span> 次以后对最后一块输出按 token 平均，各任务塔再读取均值预测转化。每个块的混合来源由前一层矩阵确定，前缀信息的来源依然是场景查表结果。稀疏混合属于数据变换，PFFN 仍是稠密参数，因而有效秩的改善应联系最后实验里的 token 激活谱来看，不能用模型参数数量或有效秩直接反推各个位置的收益。</p>
+<h2 id="section-8">3. 实验结果</h2>
+<h3 id="section-9">3.1 数据、任务及统计尺度</h3>
+<p>实验来自腾讯广告 PCAD，包括腾讯新闻、腾讯视频与 QQ 等在内的数百个产品。交互日志覆盖 2025 年 5 月到 2026 年 9 月，论文披露日样本量为数亿、特征超过一千，按时间顺序切训练、验证与测试。原文明示时间切分用于降低日志泄露，但未列切分边界、时间窗口长度、每广告位样本数以及正负转化比例。主要离线表选择 Activation、Booking、Order，也就是说整体系统支持更多目标，而主实验证据聚焦其中三种。AUC 衡量正负样本相对排序，GAUC 是广告级分组指标，可帮助观察同广告组内的排序变化。文中未给原始分数和组权重，不能从相对增量推回原始广告级 AUC。作者用分布式 GPU 和 TensorFlow 训练两层模型，骨干比较控制了输入与样本，整体密集参数使用 FTML，稀疏参数使用 FTRL。资源侧 FLOPs 指按样本计算的前向算量，与后面的服务器 QPS 不是相同测量口径。</p>
+<h3 id="section-10">3.2 等算量比较与扩大模型</h3>
+<figure><img alt="Table I 三任务预测排序与前向复杂度" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/4.jpg"/></figure>
+<p>Table I 的行以线上 6M 参数、12M FLOPs 的 PNN 加 MLP 为共同参照。三组列各有 <span class="math-inline">$\Delta$</span>AUC、<span class="math-inline">$\Delta$</span>GAUC，最后列给稠密参数和前向 FLOPs。要隔离 MoMixer 背后的设计变化，最干净的成对比较是 MoMixer-58M 与 RankUp，两者都列 58M、137M FLOPs。激活 AUC 列的相对变化从 +0.36% 到 +0.39%，预约从 +0.58% 到 +0.62%，下单从 +0.17% 到 +0.21%。这些差值是相对于同一个线上基线的相对变化栏之间相减，无法恢复对应绝对 AUC 之差。广告级指标也全部同向，尤其下单 GAUC 从 +0.65% 到 +0.79%。预约 GAUC 的差距只有 +1.27% 到 +1.28%，可见改善量不是各任务一致。RankMixer 是 55M 和 132M，规模与算量接近，比较 MoMixer-58M 时 AUC 三列差约 0.03、0.05、0.04 个相对变化百分点。观察更大的 MoMixer-100M 则把 58M 的结果进一步推到相对基线激活 +0.44%、预约 +0.67%、下单 +0.26%，但前向成本也增至 225M。该比较支持同类架构的扩容收益，无法单独识别路由策略贡献。若将广告级 GAUC 看作近似同一广告主内的收益，仍会受广告级聚合的真实分组边界和权重所限。表中没有误差条，线上实际资源也不能直接用比较静态算量的列反算。这组数字适合作为更大模型确有离线增量的证据，线上因果判断仍须对应的分流数据。在任务层还应区分总体和组内两个结果。若改动主要让跨广告的分数尺度更有区分，整体 AUC 有机会提升，但同广告的组内排序可能变化有限。这里三个任务的两个指标均改善，至少排除了只在总体 AUC 方向改善而全部组内指标停滞的简单描述。下单组内增量比相邻基准的相对差更明显，预约则更接近。论文未公布每个任务受益的广告位数、流量分段贡献及广告样本的保留规则，因此可把这一差异看作追加切片的线索，不能直接把收益归给特定广告主类型。两层训练深度一致，能控制的大块成本包括前向算量、稠密参数和输入数据，训练端的每步吞吐与显存并未在此表中列出。</p>
+<h3 id="section-11">3.3 三项组件消融与共享嵌入</h3>
+<figure><img alt="Table II MoMixer-58M 的组件消融" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/5.jpg"/></figure>
+<p>Table II 以完整 58M 模型作比较点，逐项去掉场景 tokenization、稀疏混合、或逐层 token 前缀。该问题对应两个现象。稀疏混合的去除在激活、预约、下单中分别给出 −0.025、−0.028、−0.025 的 AUC 变化，幅度较为一致，且前两列最大。下单中逐层前缀与稀疏混合去除均为 −0.025。移除输入门控的激活变化仅 −0.002，在预约与下单的变化分别为 −0.010、−0.016。去除前缀在预约为 −0.011，而下单 −0.025 是三列中最大。原文把前缀描述成 Booking 受影响最大，这句话与表内同一行的绝对值排序不符，按表 II 应保留下单降幅最大、预约相对输入门控略大、激活最小三点。文中的 AUC 对照报告到千分之一的相对变化，缺少多次训练或按广告位的误差范围。由于三个组件串在同一网络，单项删除只说明其在其他两项存在时的贡献。若要判断门控重标定和场景前缀是否替代，或者不同 token 宽度是否改变二者依赖，需要对前缀和门控两个开关做同时移除及焦点切片；当前表只能做条件化比较。静态随机索引要与去除稀疏后的具体替代实现一并固定，才能确认观察到的差距来自连边策略而非额外计算或训练设置。</p>
+<p>另有共享嵌入对照在 full 使用 58M 时做。若只允许 full 向共享表回传，lite 的 AUC 降 0.10%。完全分离表与两支共同更新公共表的预测差别可忽略，但分离表的 embedding 存储增加 89%，推理也发生重复查表。原文只提供这些汇总量，任务拆分、分支间梯度量级和优化器状态变化未给。对实验含义最稳妥的推断是 lite 的目标在共享表内需要保留自身训练反馈。终版 100M/35M 场景的共享表是否存在某些低覆盖广告位上的梯度冲突，还需同规格证据。</p>
+<h3 id="section-12">3.4 扩大模型与有效秩</h3>
+<figure><img alt="Figure 4 两种加宽方式的 AUC 随参数量变化" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/6.jpg"/></figure>
+<p>Figure 4 横轴为稠密参数量，纵轴原图为 AUC。蓝线按 token 数扩展，红线按每 token 宽度扩展。43M 与 72M 两个左侧点上蓝线较高，交叉点约 100M，黑色标点同时标注 <span class="math-inline">$T=48$</span>、<span class="math-inline">$D=384$</span>，与实际大分支一致。128M 至 185M，继续增大 <span class="math-inline">$D$</span> 的红线数值较高。从图读出的是给定参数区域下两种扩展方向的局部次序，不能用这条曲线外推到任意更深模型或替换训练数据后的趋势。100M 附近两组模型共享一个尺寸，单个共同点也不等于能确定哪一个机制出现结构性拐点。增大 token 数让更多独立投影和 FFN 子空间出现，增大宽度则增强每个 token 内的表示能力。论文没有报告两个轴各点对应的服务器吞吐，机队与延迟影响需要额外的成本扫点。实验读数提供的是下一轮模型尺寸探索区间，工程决策还需结合 Full 的更高批负载和精度配置。</p>
+<p>作者另用每个 token 在某个批次上的激活矩阵奇异值来衡量维度利用。第 <span class="math-inline">$t$</span> 个 token 的激活矩阵以样本为行，以隐藏维为列。分布集中意味着少数方向占主要权重，均匀则意味着多个方向共同起作用。原论文用奇异值本身归一，再求熵指数。</p>
+<div class="math-display">$$
+p_i=\frac{\sigma_i}{\sum_{j=1}^r\sigma_j},\qquad
+\operatorname{erank}(H_t)=\exp\!\left(-\sum_{i=1}^r p_i\ln p_i\right),\qquad
+H_t\in\mathbb R^{B\times D}.
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$B$</span> 是用来估计激活矩阵的批样本数，<span class="math-inline">$D$</span> 是 token 宽度，<span class="math-inline">$r=\min(B,D)$</span>，<span class="math-inline">$\sigma_i$</span> 为矩阵奇异值，<span class="math-inline">$p_i$</span> 为归一后的谱权重。零概率项按 <span class="math-inline">$0\ln0=0$</span> 处理。对非零矩阵，有效秩介于 1 与 <span class="math-inline">$r$</span> 之间。它测的是激活使用多个方向的程度，不能直接测某类字段的信息是否可解码，也不能替代任务表现。不同批样本或宽度显著变化时，谱的理论上界和分布也要一起记录。</p>
+<figure><img alt="Figure 5 各骨干第二层的 token 有效秩密度" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/7.jpg"/></figure>
+<p>Figure 5 横轴为有效秩，纵轴为密度，比较的是第二层 48 个 token 的统计分布。蓝线 MoMixer-58M 在较高秩区域更集中，左侧低秩尾更短，标准差 13.4。红线 RankMixer-55M 的标准差 25.7，绿线 RankUp-58M 为 20.4，两组在较低区间有更多质量。对照结构表与这个分布可以共同支持 MoMixer 在该层激活上减少维度集中，但没有证明稀疏广告位特征造成了变化。若要把表 II 中稀疏混合带来的 AUC 增量与谱联系起来，可用相同的数据切片、激活采样批、模型宽度和层位置，把去除稀疏混合的模型也放进同一图，再按低覆盖广告位验证尾部是否变化。如果只有活跃流量占比高的样本产生谱提升，结论的适用范围就不同。横轴反映单 token 内的方向利用情况，也无法回答不同 token 是否重复表示相同信息。作者把它当作结构诊断，它与 Table I 的排序改善是并列证据。如果做跨架构诊断，还要确保激活层读到的是相同位置的残差输出，并在相同序列长度和批样本分布下取谱，否则矩阵形状会改变可观察上限。</p>
+<h3 id="section-13">3.5 请求占比与推理资源</h3>
+<p>资源按同总请求量、可比硬件、预留空间、候选规模和 SLA 估算。若每个分支的单实例 QPS 与基线的倍率已测，则各分支所需实例数可由分到该支的请求量除以单实例吞吐得到。二者相加，再除以基线实例数量，推得文章式 8。</p>
+<div class="math-display">$$
+\frac{N_{\mathrm{new}}}{N_{\mathrm{base}}}
+=
+\frac{\rho_H}{1+\Delta QPS_H}
++
+\frac{\rho_L}{1+\Delta QPS_L},\qquad
+\rho_H+\rho_L=1 .
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$N_{\mathrm{new}}$</span> 和 <span class="math-inline">$N_{\mathrm{base}}$</span> 是相同请求总量下新旧配置所需的服务资源，<span class="math-inline">$\rho_H$</span>、<span class="math-inline">$\rho_L$</span> 为分支请求份额，<span class="math-inline">$\Delta QPS_H$</span>、<span class="math-inline">$\Delta QPS_L$</span> 是大、小分支单实例 QPS 的相对基线变动。若真实广告候选数、大请求的地理分布或容量利用余量不同，就应先核对实例 QPS 的测量切片；公式假定两档的并发条件和资源可用性满足作者设定。它直接给出相对容量估计，无法从比值恢复实际机器数。</p>
+<figure><img alt="Table III 两个推理分支的容量与服务开销" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/8.jpg"/></figure>
+<p>Table III 同时量出参数两大档，full 为 100M，lite 为 35M，原始线上模型为 6M，前向算量分别 225M、71M 对 12M。部署后测得 full 的单实例 QPS 比基线低 54.18%，lite 则高 17.50%。后一结果和静态 FLOPs 从 12M 到 71M 可并存，论文把较高模型 FLOPs 利用率与 FP16 混合精度作为解释，旧基线为 FP32。把 20% 和 80% 请求比例分别除以 0.4582 和 1.175，得到 0.4365 与约 0.6809，合计约 1.11734。作者按表内四舍五入披露资源增长 11.7%。重要的是把两支每实例 QPS 先换算成容量需求再加总，不能先作 20% 和 80% 加权平均，然后对平均吞吐直接取倒数。若用 full 处理所有请求，吞吐同样假定在 0.4582 时，容量比为约 2.182，资源增长约 118.2%，作者用此比较增量成本约降到十分之一。全量 full 是式 8 的反事实，在排队、机型、候选规模或服务拓扑改变时需要重估。论文报告 P99 达到生产 SLA，未列出毫秒、具体 GPU 或并发压测配置，因此不能在其他部署环境直接套用机队比例。100M 参数是进入 full 的请求才实际执行的规模，已给小分支单机结果让读者能复算流量组合的服务预算。换算也隐含大、小两个分支各有独立容量，可以按稳定的比例切分请求。实际线上常见的整数台阶、峰值加权、预留备用实例和集群间的流量倾斜会改变采购或配额压力。小分支平均 QPS 变好并不保证它在活动峰值有同样的提升幅度，尤其当一条排序请求中的候选数和特征取回分布同步变化时。可以沿用文章的一致负载思想，给每档报告可持续请求量、候选吞吐和尾时延三个量，再以分时观测到的份额做容量回算。这样能把模型效率改善和调度造成的利用率变化分开记录。式中两项相加估计的是运行资源需求，训练两支的 GPU 成本、共享表维护、路由控制面与回滚开销应另计。</p>
+<h3 id="section-14">3.6 十二天线上实验</h3>
+<figure><img alt="Table IV 分档与整体的在线相对变化" loading="lazy" src="../assets/images/moira-scenario-value-ad-ranking/9.jpg"/></figure>
+<p>Table IV 给 12 天实际生产流量实验。大分支覆盖的高价值流量，激活、预约和下单 AUC 相对增长 0.73%、0.70%、0.38%，GMV 增长 2.64%。小分支覆盖的低价值流量对应 0.40%、0.39%、0.21% 和 0.64%。整体 AUC 三列 0.55%、0.51%、0.27%，整体 GMV 增长 1.96%。整体统计还包含未做价值分档的保量合约广告，GMV 加总的权重取决于各组基线 GMV。请求份额 20/80 适用于推理路由，无法用它复算总体 GMV，也不能拿来解释 A/B 的实验组和对照组流量分配。论文指出高价值段贡献了大多数增长，低价值段在 35M lite 已较基线扩大约六倍的情况下也有提升。能从该表得出的实际结论是模型架构、不同容量及广告位分档的组合，在作者所述流量上取得相对 GMV 增量。由于未披露实验随机化单位、精确日期、样本量、显著性和各档历史 GMV，无法将增量分给某个 MoMixer 模块、值分档或混合精度。高低档结果也不能视为 full 和 lite 在同流量上的胜负。若目的是衡量切换阈值与净收益，最有用的补充应是相同位置、同窗且同精度的双分支对照，观察该位置改派之后的边际收益与服务消耗。作者称框架已全量部署，该陈述来自论文的上线状态，没有独立的运行监控数据。把高档和低档视作预先定义的业务人群时，组内 AUC 与组内 GMV 回答的是不同问题。AUC 可以反映正负转化的排序质量，最终 GMV 还受到竞价、曝光和成交价格构成影响。即使两个档的 AUC 增长比例相差不大，单位请求带来的总成交贡献也可能差异很大。因此，高档解释应结合它原有的交易额与投放目标看，低档则应核对小模型是否改善了候选选择或概率标定。作者没有给这个分解；数据足以证明报告里的整体线上包改善，但无法定位到某一个后链路机制。</p>
+<h2 id="section-15">4. 总结</h2>
+<h3 id="section-16">4.1 架构、训练和路由的取舍</h3>
+<p>Moira 把同一问题放在两个层面测量。MoMixer 让场景向量既参与输入门控也进入每个块。实证支持主要来自同预算的多任务 AUC/GAUC、逐项消融和 token 激活有效秩。部署层让两个容量的分支在全样本上学习且共同更新嵌入，到线上才按广告位价值分流。模型对低价值请求也有升级，资源比由单机吞吐和分档请求量共同决定。两个层面需要分别验证：结构有同 FLOPs 参照，线上是整套方案效果。值得借鉴的是同步产出分档质量和分档资源结果，让流量预算有两个可验证的量，避免把 16.7 倍参数当作所有请求平均推理成本，也避免用总 GMV 掩盖某边级联变化。对大模型服务而言，如果请求复杂度、业务服务等级或可量化增量存在结构性差异，可复用“条件表征改善质量、路由控制算力”的实验思路。广告位历史收入和语言模型任务价值的分母各自需要重新定义。计算资源允许的情况下，可直接重放同一位置的请求，测量模型升级是否真的改变排序及有效候选留存。若用历史收入或显式任务级别先做粗分档，再让更细的信号只处理边界流量，就能在保持主路由稳定的同时估计增量是否集中在极少数请求。</p>
+<h3 id="section-17">4.2 实证局限</h3>
+<ol>
+<li><strong>分档效用使用历史平均收入。</strong> 它受广告供给、结算方式、活动、请求与曝光差异影响，只能近似给出哪些位置能承担成本。对那些基线很强但收入高的位置，大模型边际增量可能已经较小。</li>
+<li><strong>线上结果以整体组合呈现。</strong> A/B 报告给 12 天和三类相对 AUC、分档 GMV，缺少同档固定样本的 full 对 lite、同精度的资源比较、分配单位以及统计区间。资源节约与模型机制要在独立对照中估计。</li>
+<li><strong>跨分支校准尚未展开。</strong> 全样本训练和共享表让两个分支覆盖同一分布，不能保证两套偏置、截距和概率校准保序。在竞价联动、新广告位上线或价值临界位置换档时，校准变化会影响预算。</li>
+<li><strong>外推到其他产品和队列需重新计算。</strong> 论文来自一家平台及其流量组合。FLOPs 与 QPS 方向并不一致，具体服务硬件、绝对 P99、队列水位、请求和候选分布未公开。容量比例依赖相同服务边界、服务水平和负载。</li>
+<li><strong>有效秩与静态采样需要更直接的证据。</strong> 第二层的 48-token 谱只代表一个诊断层。多种随机连边、多个训练种子、按广告位切分和场景信息的探针结果没有公开，无法确认稀有特征得到保护的覆盖面。</li>
+</ol>
+<h3 id="section-18">4.3 后续验证</h3>
+<ol>
+<li><strong>把路由收益拆到广告位边际量。</strong> 在若干广告位的共同样本上分别测 lite 与 full，保持候选与召回版本、出价设置和服务精度一致，记录每请求收益差和可持续 QPS 差，再比较按历史价值排序和按估计增量排序在固定预算下的组合。</li>
+<li><strong>复算场景模块与服务瓶颈。</strong> 用相同 58M 规模，对门控、前缀、稀疏混合记下开关和采样种子。除三任务 AUC 与广告级 GAUC，还要测两个场景表访问、索引读取、PFFN 与整链路尾延迟。这样能区分稠密矩阵执行效率和服务数据流开销。</li>
+<li><strong>增加临界位置及异常回放。</strong> 追踪临界广告位在一日内和两日交界的请求份额、移动方向和小大模型之间的校准差，把新位置没有 30 日历史、分档标签延迟、full 过载和共享 embedding 版本切换列入回放，再观测报表与路由分母能否对应。</li>
+</ol></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

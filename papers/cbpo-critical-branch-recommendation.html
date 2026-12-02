@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>中国人民大学与腾讯 CB-DPO：面向生成式推荐的关键分支偏好优化 | liuzhao09</title>
+<meta content="用层级干预定位预训练优势，按分支误差构造局部偏好；Table 1 的模型与数据集分列以及负例值得拆开。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / cbpo-critical-branch-recommendation</p><h1 class="paper-title">中国人民大学与腾讯 CB-DPO：面向生成式推荐的关键分支偏好优化</h1><p class="paper-dek">用层级干预定位预训练优势，按分支误差构造局部偏好；Table 1 的模型与数据集分列以及负例值得拆开。</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">语义 ID</span><span class="tag">偏好优化</span><span class="tag">2026-12-03</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>中国人民大学</dd></div><div><dt>记录日期</dt><dd>2026-12-03</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 候选生成从独立物品打分变成树上搜索</a>
+<a class="toc-l2" href="#section-3">1.2 同一正负对可以携带不同粒度的错误信号</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 层次 SID 词表与双向语义预热</a>
+<a class="toc-l2" href="#section-6">2.2 早期码位的语义与行为干预</a>
+<a class="toc-l2" href="#section-7">2.3 序列 DPO 的尺度和方向干扰</a>
+<a class="toc-l2" href="#section-8">2.4 首分叉偏好、全正例损失与分层采样</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 数据集、预处理与反馈定义</a>
+<a class="toc-l2" href="#section-11">3.2 分层探针和历史扰动</a>
+<a class="toc-l2" href="#section-12">3.3 完整物品结果与普通 DPO 对照</a>
+<a class="toc-l2" href="#section-13">3.4 条件命中、正例分数与输出熵</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 得到的判断与适用范围</a>
+<a class="toc-l2" href="#section-16">4.2 后续跟进</a></nav><article class="article markdown-body"><h1>中国人民大学与腾讯 CB-DPO：面向生成式推荐的关键分支偏好优化</h1>
+<p><strong>英文题名</strong>　Aligning Where It Matters: Critical-Branch Preference Optimization for LLM-based Generative Recommendation</p>
+<p><strong>作者</strong>　Ruifeng Ren、Shaojie Zhu、Yudong Li、Jingsen Zhang、Yong Liu、Chengxiang Zhuo、Zang Li</p>
+<p><strong>机构</strong>　中国人民大学高瓴人工智能学院，合作机构为腾讯平台与内容事业群。前两位作者共同贡献，第一作者在腾讯实习期间完成相关工作。</p>
+<p><strong>公开记录</strong>　arXiv v1 于北京时间 2026 年 12 月 1 日提交，列入美东 12 月 2 日公告。精读日期为北京时间 12 月 3 日。未核验独立作者项目或代码。 <a href="https://arxiv.org/abs/2612.01649">论文原文</a></p>
+<p>生成式推荐把物品地址拆成可逐级预测的离散码。本文在两个短视频数据集上定位容易发生错误的码位，并尝试用同一用户历史下的正负反馈纠正最早的分支选择。</p>
+<p><strong style="color:#c2410c">预训练大模型能用层次语义 ID 做生成式推荐，但不同编码层对推荐的作用仍不清楚。序列级偏好优化把最早的关键分叉与已进入不同路径的后续码位相加，因此无法保证改善决定生成路径的关键选择。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 候选生成从独立物品打分变成树上搜索</h3>
+<p>序列推荐收到最近一串用户事件，要找下一次最可能触发正反馈的物品。常见检索器计算用户表征，再在向量索引中召回一组近邻。另一种做法把物品先离散化为多个码，并把历史和目标统一表示成离散 token 序列，让模型自回归生成目标的语义 ID。共用一个前缀的物品在树上共享参数和部分搜索路径，首个 token 可以学习粗粒度模式，后续 token 逐步识别细分物品。训练中每个位置往往都收到同一个完整正例的下一个 token 监督。上线生成或离线模拟真实生成时，模型的类别判断、候选剪枝、后续路径与最终返回物品共同决定命中。</p>
+<p>这种结构让条件分层诊断有了实际意义。若目标物品路径的第一层在 beam 中从一开始就被淘汰，第二、三层的条件准确率再高，最终也无法沿原目标路径返回该物品。在给定真值前缀的协议下，测试会强制把模型放回正确分支再测下一层，可以发现哪一步错，却无法反映自由生成中 beam 已被哪些分支占用。相反，整体物品命中可以反映最终输出，但无法给出退化发生在哪一层。本文把两种结果配对观察，重点考察第一和第二个分支。理解这种配对对于模型落地很重要，同样的整体差值可能来自早期检索覆盖、细分叶子排序或者数据构造变化，对应的排查工具完全不同。</p>
+<p>大语言模型有丰富的文本知识，但新 SID 只是一组新增的词表行，其初值不会知道代码指向什么。若仅在行为序列上适配，词表向量、物品语义和用户偏好需要同步从推荐监督建立，低频物品的自然语言线索在这一过程中很容易被压缩掉。论文先教 Qwen3 在类别路径、描述标签与 SID 之间相互翻译，再让它对行为序列做下一物品预测。这个阶段设计同时带来一个可审计变量：在同一主干上拿掉预热，观察端到端和条件分层命中变化。此外还比较约 2631 万参数的 TIGER，后者共享编码及推荐训练数据，采用另一种主干。跨主干比较把架构规模和预训练知识同时纳入变化范围，因此只能用于描述两条训练方案的差异。</p>
+<p>这一问题可以进一步拆成目录表示和模型决策两部分。码本来自物品语义向量的逐级量化，历史中的每一次交互仍带着具体曝光语境。两个物品可能在类别上接近，却有明显不同的用户反馈。反过来，不同类别也可能在一个用户会话里同时满足需求。因此，码本分支承载的内容相似性只是可用线索，哪条分支符合当前用户兴趣仍需由 Seq2Item 从反馈中学习。只比较重建准确率容易把语义复原与行为预测混为一谈。在原文中，前者的输入是单个物品的码，后者则输入多个历史物品码，目标也换成下一物品的完整码。两项结果方向一致才提供了更完整的动机。</p>
+<p>早层判断还与搜索预算相连。如果多数请求都大量保留首层分支，即使真实路径概率偏低，后层仍有机会修正细粒度排序，但候选展开和打分成本更高。如果首层 beam 很窄，最早一次错误会立刻成为硬剪枝，靠下游排序无法拿回根本未返回的物品。作者统一两种主干的目录约束与候选生成形式，让对照围绕已训练模型实际保留哪些分支。对工业召回来讲，首层条件命中还应和首层有效分支数、每个分支下叶子规模以及固定成本可覆盖多少目录一起看，避免在低分支节点得到趋近饱和的局部指标后误判整个召回空间。</p>
+<p>仅有下一码预测还带来一个监督问题，历史后可能有多个合理候选，但日志只能看到在给定曝光策略下真正出现的反馈。对目标物品全码做最大似然训练会提高观测正例的若干条件概率，却不会告诉实验者正例最应在哪个分叉战胜一个实际出现过的相近竞争物品。作者使用同一用户历史下构造的正负对，明确这两个候选何时分开，也因此需要同时审查负例来源和首分叉深度。</p>
+<h3 id="section-3">1.2 同一正负对可以携带不同粒度的错误信号</h3>
+<p>当正反馈物品与低价值物品来自接近的曝光时间，可把它们写成共享用户历史条件下的正负配对。如果两者只有最后一个 SID 不同，模型已经把用户分到同一粗类，错误发生在细分物品选择，首层不会收到分叉监督。若两者在第一层就分开，正例后续 token 以一个类目为条件，负例后续 token 以另一类目为条件，二者的条件分布各自依赖不同前缀。序列偏好损失仍把这些后续位置累加起来。结果可能是模型尽力压低负例路径的深层完成概率，整条序列相对偏好看起来更好，但第一步选类目时两者的相对概率并无改善。训练配对是否同窗、负例是否真实曝光、历史是否只包含在预测时点之前可见的行为，也会改变偏好信号的可信度。</p>
+<p>本文将三个问题串起来。首先，先后层是否有不同的语义恢复能力，可分别做保留前缀和扰动单层的对照。其次，早期码提供的行为信息能否由补全后缀弥补，需要只扰动历史物品的编码，保持预测目标不变。最后，若首个真正分歧的码位值得纠正，应比较序列 DPO 与局部分叉偏好，并检查对正例绝对分数的影响。三个问题依次对应词表语义、条件预测和损失几何，数据口径各不相同。前二者建立有理由关注早层的证据，第三者才决定怎样把偏好更新施加到这个位置。</p>
+<p>需要保留一个前提，前缀是特定 BGE 表征与 RQ-VAE 码本学习后产生的顺序。不同量化器可以改变信息在各层的分布，即使同一个量化器，对更稀疏的数据、不同类别体系和不同历史窗口也可能让关键层移动。本文的干预所回答的是已训模型里改变这些码会怎样。若要把结果解释成所有 SID 体系的公共规律，还要重复改变码本构造，并对各层候选分支数量和真实上下文分布做分层对照。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 层次 SID 词表与双向语义预热</h3>
+<p>原文 §2.1 先用 BGE 对物品语义做向量编码，经 RQ-VAE 得到顺序码字。每层都从自己的集合选一个码，Qwen3 的词表给同值异层的码不同的 token 语义，同时用两个边界 token 隔开相邻物品。<strong>码字在每个数据集内绑定到层号与固定词表</strong>，避免把共享词面当成可跨层替换的概念。设层数为 <span class="math-inline">$L$</span>，新增词表规模取所有码本槽数之和，加上物品开始与结束标记。</p>
+<div class="math-display">$$
+s=(\mathrm{sid}_0,\ldots,\mathrm{sid}_{L-1}),\qquad
+\mathrm{sid}_i\in C_i,\qquad
+|\Delta V|=\sum_{i=0}^{L-1}|C_i|+2 .
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$C_i$</span> 为第 <span class="math-inline">$i$</span> 层码本，<span class="math-inline">$\mathrm{sid}_i$</span> 为该物品在这一层的索引。按此计算，KuaiRec 的三组 256 码本新增 770 个 token，KuaiRand-1K 的四组 1024、512、256、64 槽位新增 1858 个。新行按旧词嵌入均值与方差初始化，旧词嵌入行和预训练骨干冻结，训练更新新 SID 嵌入和 LoRA 参数。附录给出秩 16、缩放系数 32，并报告约 1743 万个 LoRA 可训练参数。该统计与主干名义参数量对应两个口径。两数据集预热样本量、词表大小不同，跨数据集的同层难度随码本和物品分布一起变化。</p>
+<p>Context2SID 输入层级类别路径、物品描述及标签，目标输出是一条完整短码。SID2Context 输入完整短码，目标重建类别和语义描述。第二阶段每批把两个方向按一比一混合，避免只练逆映射后损伤自然语言到 token 的能力。完成预热后转入 Seq2Item，输入为最多二十个历史物品码，预测目标正反馈物品的完整码。<strong>偏好训练沿用已有 SID 和推荐基线，只改变监督方式。</strong> 评估时从用户历史出发，以目录 trie 限制合法前缀、用 beam search 返回物品候选。双向翻译、历史后的监督、正负配对依次发生在训练侧，线上式生成路径不接收配对、物品描述或真值前缀。TIGER 使用相同 SID 及序列推荐监督直接训练，省去语言预热。论文使用四张 40 GB A100，预热学习率为十的负三次方，Qwen3 的 Seq2Item 学习率量级降到十的负四次方。</p>
+<h3 id="section-6">2.2 早期码位的语义与行为干预</h3>
+<p>原文 §2.2 从两个角度隔离语义贡献。SID2Context 中的后缀替换实验冻结前面的码位，从对应码本随机重抽最后若干个码，测试留下的前缀是否保留足够的语义线索。单层替换则固定其余各层，只重抽其中一层，测被替换位置是否难以由其他信息补偿。第一种试验考察前缀供给了多少信息，第二种试验考察每层在其余码位已知时的额外贡献。类别指标要求前两级类别均正确，标签指标只要求命中至少一个参考标签。类别和标签有不同分母解释。标签命中升高也无法保证整条描述、同款物品或精细类别已恢复。</p>
+<p>Seq2Item 干预改成截除用户历史物品 SID 的后缀，预测目标的 SID 保留完整。自由解码计算整体物品命中的相对保留率，分层测试则提供真实目标前缀并只预测下一码位，比较各层的条件 Hit@K。只干预历史可以把信息损失定位到推荐输入侧。若同时截短真值目标，候选空间变小，完整物品命中就失去了比较意义。<strong>晚层条件命中接近饱和的原因之一是正确前缀已经缩小了剩余的搜索空间。</strong> 论文用实验定位概率最易丢失的阶段。复现时需记录每层有效分支数，因为前缀下合法选择数较少也能推高该层的 Hit@K，不能单用后层高命中反推后层可以删去。</p>
+<h3 id="section-7">2.3 序列 DPO 的尺度和方向干扰</h3>
+<p>给定同一个用户历史 <span class="math-inline">$x$</span>，正例的码是 <span class="math-inline">$s^+$</span>，负例是 <span class="math-inline">$s^-$</span>。常规 DPO 用当前策略对整条序列的对数概率和参考策略的对数概率形成差值，再比较正负例的差值。定义逐位置增量与首个不相同的位置，便能看出序列偏好中有多少梯度实际作用在同一个前缀下的选择上。</p>
+<div class="math-display">$$
+\begin{aligned}
+\log \pi_\theta(s\mid x)&amp;=\sum_{i=0}^{L-1}\log\pi_\theta(s_i\mid x,s_{&lt;i}),\\
+r_i(s)&amp;=\log\pi_\theta(s_i\mid x,s_{&lt;i})-\log\pi_{\mathrm{ref}}(s_i\mid x,s_{&lt;i}),\\
+m_i&amp;=r_i(s^+)-r_i(s^-),\qquad
+t=\min\{i:s_i^+\ne s_i^-\}.
+\end{aligned}
+$$
+</div>
+<div class="math-display">$$
+\mathcal L_{\mathrm{DPO}}=-\log\sigma(\beta M_{\mathrm{seq}}),\qquad
+M_{\mathrm{seq}}=m_t+M_{\mathrm{suffix}},\quad
+M_{\mathrm{suffix}}=\sum_{i=t+1}^{L-1}m_i .
+$$
+</div>
+<p><span class="math-inline">$\sigma$</span> 是 sigmoid，<span class="math-inline">$\beta$</span> 调节偏好强度，<span class="math-inline">$\pi_{\mathrm{ref}}$</span> 是固定参考策略。<span class="math-inline">$i&lt;t$</span> 的 token 和前缀完全相同，故 <span class="math-inline">$m_i=0$</span>。唯有位置 <span class="math-inline">$t$</span> 的两个选择共享前缀且候选码不同。再后的两条路径已各自条件化，把后缀纳入和式会同时更改偏好损失的饱和程度与参数更新方向。对一条配对做步长 <span class="math-inline">$\eta$</span> 的梯度下降，用关于参数的梯度 <span class="math-inline">$\nabla_\theta$</span>，首分叉边际的一阶变化来自以下两项。</p>
+<div class="math-display">$$
+\Delta m_t=
+\eta\beta\sigma\!\left(-\beta(m_t+M_{\mathrm{suffix}})\right)
+\left(\|\nabla_\theta m_t\|^2+
+\langle\nabla_\theta m_t,\nabla_\theta M_{\mathrm{suffix}}\rangle\right)
++O(\eta^2).
+$$
+</div>
+<p>当后缀边际为足够大的正值，sigmoid 系数会收缩，尚未纠正的关键选择得到更弱的优化。若后缀梯度与关键边际梯度相反，点积可能抵消或超过平方范数，关键边际连方向也可能变错。若两者一致，后缀也可能有帮助，因此作者得出的结论是序列偏好缺少对该分叉的单调改善保证。论文主张裁去后一段的理由并非后面的 token 没有语义，而是这些分数来自不同条件，不能承担同一分叉的直接比较。</p>
+<figure><img alt="Figure 1：首分叉前后的偏好信号" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/1.jpg"/></figure>
+<p>Figure 1 将早层语义和历史行为两项观察放在左边。服装例子里，替换最后一码后仍可恢复同类描述，替换早码则可能变成运动鞋，示意同一个码本层级内语义破坏并不对称。下半部分固定要预测的下一物品，从历史码中删去最后一层以表示行为干预，读图时应当和上方的单物品语义恢复分开。右边用相同的正负对绘出两种损失。两个后缀分别沿已分开的前缀生成，框中的首个不同 token 才共享同一个当前上下文。普通 DPO 的边际系数受两条后缀总和影响，图中也画出它与首分叉梯度之间的内积。CB-DPO 去掉这两种耦合，直接给纠错位置正负监督。图中自然语言与具体 SID 值用于说明路径机制，真实训练依赖短视频反馈和数据集内码本。该示意既没有给出边际的跨样本均值，也没有证实分叉优化会在任一批次或任一用户请求上改善排序。下一部分的分层命中和整物品结果负责检验这条机制能否解释观测增益。</p>
+<h3 id="section-8">2.4 首分叉偏好、全正例损失与分层采样</h3>
+<p>CB-DPO 逐对找到 <span class="math-inline">$t$</span>，用指示掩码在偏好部分只保留 <span class="math-inline">$m_t$</span>。附加 NTP 用完整正例序列对数概率抑制 chosen 分数被挤压。设批大小为 <span class="math-inline">$|B|$</span>，第 <span class="math-inline">$k$</span> 条样本的首分叉为 <span class="math-inline">$t_k$</span>，正例权重为 <span class="math-inline">$\lambda$</span>，聚合式为：</p>
+<div class="math-display">$$
+\mathcal L_{\mathrm{CB-DPO}}=
+\frac{1}{|B|}\sum_{k=1}^{|B|}
+\left[-\log\sigma\!\left(\beta\sum_{i=0}^{L-1}\mathbf1[i=t_k]m_i^{(k)}\right)
+-\lambda\log\pi_\theta(s^{(k,+)}\mid x^{(k)})\right] .
+$$
+</div>
+<p>偏好项单独作用于某一条配对时，小步更新的一阶变化改写为下式。只要 <span class="math-inline">$\eta$</span> 与 <span class="math-inline">$\beta$</span> 为正，且当前点的 <span class="math-inline">$\nabla_\theta m_t$</span> 非零，一阶系数为正。<strong>这个局部结论针对逐对的首分叉偏好项。</strong> 纳入整条正例 NTP 或与其他配对求平均时，额外共享参数梯度会出现新点积。大步更新的高阶项也可以改变结论，因此它无法提供完整优化过程的逐样本单调性保障。</p>
+<div class="math-display">$$
+\Delta m_t=
+\eta\beta\sigma(-\beta m_t)\|\nabla_\theta m_t\|^2+O(\eta^2).
+$$
+</div>
+<p>构造训练对时重点覆盖 <span class="math-inline">$t=0$</span> 与 <span class="math-inline">$t=1$</span>，按首分叉深度分层维持小批次内比例，避免训练长期由某一层的高频负例支配。KuaiRec 首层分叉要求正负交互相距不超过三分钟，第二层分叉允许负交互发生在正例前两小时。每个正例至多配一个负例。KuaiRand-1K 首层要求曝光时刻相同，第二层也向前看两小时，优先用点击后无强正反馈的物品作为负例。采样规则本身决定梯度会看到多近的竞争物品，训练数据要保留用户、时间、正负反馈以及所属层。相比只写一个全局负采样倍率，这种逐层记录能发现由于时间窗口或目录热门度造成的训练对集中。附录也尝试有参考与无参考设置，但没有逐配置公开足以复原最优表格行的所有训练工件。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 数据集、预处理与反馈定义</h3>
+<p>KuaiRec 使用 Big Matrix 中 2020 年 8 月 27 日至 9 月 5 日的连续区间构造 Seq2Item 序列。观看比大于 1 的互动同时用于历史与预测目标。偏好负例优先选择观看比相对高、但不超过 0.8 的物品。KuaiRand-1K 使用全时段，长播、点赞、关注、评论、转发和主页访问定义强正反馈。历史另含点击，偏好负例优先为点击但无强正反馈。作者对 KuaiRand-1K 移除空描述、缺失类别、重复描述和模板文本等弱语义物品，得到一套与 SID 重建相容的样本空间。原文没有给出被过滤和保留人群的分层交易或观看分布，跨规模外推时需保持样本资格一致。</p>
+<figure><img alt="Table 3：预处理后数据集的用户、物品和互动" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/8.jpg"/></figure>
+<p>Table 3 的 KuaiRec 规模为 7176 用户、10728 物品、12530806 次互动、83.7229% 稀疏度。KuaiRand-1K 为 1000 用户、1885630 物品、6223803 次互动、99.6699% 稀疏度。表格统计是论文的预处理数据盘点。实际 KuaiRec Seq2Item 使用上述连续子区间，且预测目标另按反馈条件筛选。物品数也没有给出分层训练正负对的规模。两数据集物品密度、反馈类型、历史构造和码本形状同时不同，因而结果差距可能涉及样本、词表或分支可分性，不宜仅凭这一张表将 KuaiRand 的较大提升归到强反馈类型。还需要确认那些空描述和模板类在真实服务中的占比，否则过滤后的检索基准会低估长尾目录的困难。</p>
+<h3 id="section-11">3.2 分层探针和历史扰动</h3>
+<figure><img alt="Figure 2：语义预热曲线和逐码位相对优势" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/2.jpg"/></figure>
+<p>Figure 2 左侧四舍五入展示训练轮次中完整物品的 Hit@5，使用有预热和无预热两种 Qwen3 设置。曲线旁还有若干离散的 checkpoint 采样点，个别点上下交错，曲线传达的是随训练演进的整体趋势。右侧在给定真实前缀的条件下比较 Qwen3 与 TIGER。KuaiRec 的第零层三种 <span class="math-inline">$K$</span> 下平均相对改善约 5.19%，第一层平均约 −0.87%，第二层接近零。KuaiRand-1K 的第零、第一层平均约 +2.43% 和 +5.26%，后二层约 +0.15% 和 +0.01%。这些平均是图中多个 Hit@K 相对差的汇总，不能和整物品 Hit@5 的绝对百分点互换。对较深位置近零的观测也要结合前缀固定后可选范围变窄来读，尤其是表 4 中接近一的条件基线。</p>
+<figure><img alt="Figure 3：随机替换不同层对语义重建的影响" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/3.jpg"/></figure>
+<p>Figure 3 左两图保留前缀、逐步随机替换后缀，右两图逐次只替换单层。KuaiRec 的类别基线 69.44%，随机替换最后层只少 1.38 个百分点，随机替换最早层的图中差值为 −65.33 个百分点。对应标签命中基线 46.39%，只换末层少 0.45 个百分点，只换最早层少 29.98 个百分点。KuaiRand-1K 的类别基线 84.34%，只换末层在右图少 2.88 个百分点，只换最早层少 80.92 个百分点。图中的这些数字是相对各自完整 SID 对照组的绝对差，而非除以基线后的比率。早层表现为更强的粗分类与标签线索，连换多层依然会使结果变差。随机替换还可能送入未见或跨类不一致的组合，故这些差值描述模型面对该干预的敏感度。若把它用于码本设计，应加上合法且频率匹配的最近邻替换对照。</p>
+<figure><img alt="Figure 4：截短历史后整物品命中和分层命中的变化" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/4.jpg"/></figure>
+<p>Figure 4 左侧按保留率比较截掉历史物品后缀后的完整目标 Hit@5 和 Hit@10。KuaiRec 去掉最后一层后 Hit@5 保留 94.2%，去掉两层降到 55.7%，同条件 Hit@10 保留 64.4%。KuaiRand-1K 去掉最后一层后 Hit@5 保留 92.8%，去两层时约 57.0%，去三层约 48.6%。最后两种设置的 Hit@10 都约为 57.0%。右侧报告真值前缀条件下 Hit@5 的相对变化，KuaiRec 截两层时最早层约 −10.0%，第二层约 −4.2%。KuaiRand-1K 截三层时第二层约 −5.2%。右侧测同一个固定真值前缀下首可变 token 的候选覆盖，左侧还承受多步 beam 的误差传播。两图不能相乘求联合成功率。对实际需要保持 ID 解析的推荐链路，后缀可在历史输入中变短的现象也不直接意味着目标输出可以省略后缀。</p>
+<h3 id="section-12">3.3 完整物品结果与普通 DPO 对照</h3>
+<figure><img alt="Table 1：两种主干在两个数据集的整体推荐结果" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/5.jpg"/></figure>
+<p>Table 1 的 H@5、H@10 衡量目标物品是否出现在前五或前十，NDCG 进一步区分排在前面还是靠后。按表中小数读数，Qwen3 在 KuaiRand-1K 的 H@5 从 0.0988 经标准 DPO 降到 0.0847，经 CB-DPO 升到 0.1129。CB-DPO 相对 Base 增加 0.0141，即 1.41 个百分点、相对上升 14.27%。H@10 的对应变化是 0.1411 到 0.1637，绝对 2.26 个百分点、相对约 +16.02%。同一数据集的 TIGER 从 0.0988 提升至 0.1214 的 H@10，绝对差也是 2.26 个百分点，但较低的分母使相对增幅变成 +22.87%。百分比显示的改善幅度不可脱离起点比较。原表已单列基线和相对差。</p>
+<p>KuaiRec 的结果更接近持平。Qwen3 的 H@5 由 0.03696 变为 0.03724，NDCG@5 由 0.02515 变为 0.02550，H@10 反而由 0.05666 降至 0.05655。TIGER 在这份数据上的 CB-DPO H@10 为 0.04604，低于标准 DPO 的 0.04612，虽均高于 Base 的 0.04574。对预热对照也须保留非统一趋势，Qwen3 在 KuaiRand-1K 的 H@10 表中，有无预热都是 0.1411，其他几项更支持语义预热。两套主干上的收益支持“局部偏好机制不限于大型语言主干”，但证据受限于两个短视频数据集、基线设置和相同量化框架。报告里没有线上流量、分桶曝光、完播时长或服务 P99，因此高相对离线收益需在业务假设中单独验证。</p>
+<p>按两数据集分别保留不同的反馈定义，能防止计算总体基线时把点击、长播和观看比事件混成同一目标。若要检验作者提出的偏好对质量解释，可先在 KuaiRand 内固定码本和主干，只改负例来源，在点击无强反馈、纯曝光和观看充分但不足阈值的三个子集分别算首分叉层级分布、正负对数量和同样候选预算下的命中差值。再固定反馈类型，对比同一曝光与拉开时间窗的采样。两组实验能区分行为证据更强、对比样本更近以及正负两边的目录曝光不同等因素。表内结果没有完成这些拆分，所以可把它们作为后续复验路径，维持本次跨数据集结论的观察性质。</p>
+<p>若要复核小幅波动是否来自候选搜索，应分别保持同一批用户时点、真值物品和目录 trie，改变允许并存的 beam 数，看每个候选初次分叉的位置和真值路径出局顺序。若差异集中在少数高频前缀，还可以按节点的叶子数及目标物品热度分层，观察总量改善是否覆盖长尾。主结果表只有固定评估口径下的汇总值，未按请求时长或算力给出效率数据，也没有测试目录更新、语义缺失或人群迁移时的鲁棒性。这里可核验的是同表的排序收益，以及截断阈值变化时出现的持平或负向项。</p>
+<p>对主结果的复验还要保存参考策略版本。附录给 Qwen3 和 TIGER 同样的偏好温度候选集合，但 NTP 权重搜索范围不同，两者都尝试了有参考和无参考设置。没有每个配置的逐次结果时，表格比较反映作者选取的各方法参数化结果。若复现实验为各策略分配不同的调参预算，比较时需将该差异列入记录。尤其是 KuaiRec 的小变化，在没有重复种子分布或置信区间的情况下，处于同一数量级的候选差异应逐项呈现。</p>
+<h3 id="section-13">3.4 条件命中、正例分数与输出熵</h3>
+<figure><img alt="Table 2：KuaiRand-1K 的真值前缀分层命中" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/7.jpg"/></figure>
+<p>Table 2 的数值乘一百，Qwen3 的第二个 SID（Level 1）Hit@5 在 Base、普通 DPO、CB-DPO 中分别为 11.3985%、11.1146%、11.9213%，CB-DPO 相对 Base 高 0.5228 个百分点，即相对 +4.59%。Level 0 从 19.4621% 到 19.6865%，是 +0.2244 个百分点。Level 3 的表中变化接近零，Hit@5 还从 99.6213% 略降到 99.6181%。TIGER 的 Level 1 从 10.8244% 升到 11.1724%，相对 +3.21%。这些读数支持早层的训练差异仍可在固定前缀下观察到。它们没有给出早层被误判时，后续分支或另一物品是否能够回收同一最终利益。这个问题需要对固定 beam 阈值计算目标路径的首次被剪层、候选数量与终端物品指标。</p>
+<figure><img alt="Table 4：KuaiRec 三层编码的条件命中" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/9.jpg"/></figure>
+<p>Table 4 将条件诊断放回 KuaiRec，同时把显示单位恢复成小数。Qwen3 在第零层 H@5 从 0.09864 变为 0.09952，第二个位置从 0.73098 变为 0.73655，第三个位置从 0.99959 到 0.99961。首层 Hit@20 却由 0.28112 降到 0.28094，说明指标改善还依赖 <span class="math-inline">$K$</span>。TIGER 的初层 Hit@5 从 0.08850 升至 0.09036，但在第三层三种 <span class="math-inline">$K$</span> 持平。对照 Table 2 的 Level 1 在 11% 左右，而这里在 73% 左右，差异可能来自目录规模、层级码本宽度与分支占用的共同影响。用 KuaiRec 的后层高条件召回来决定 KuaiRand 的 beam 宽度，会绕过这个分母差异。比较绝对改善前先核实单位，表 4 的 0.09952 对应 9.952%，可与其他表的百分数统一。</p>
+<figure><img alt="Figure 5：正例 NTP 对分数、边际和熵的约束" loading="lazy" src="../assets/images/cbpo-critical-branch-recommendation/6.jpg"/></figure>
+<p>Figure 5 把正例分数、偏好边际和层级熵拆开。去掉 NTP 时，前两层 chosen 分数明显下滑，尤其第零层末期接近 −11，而边际却升到约 2。带 NTP 时 chosen 分数围绕原有范围波动，边际的上升幅度更小，绝对概率的稳定性更好。无 NTP 的第零、第一层熵有明显下降，有 NTP 时的对应曲线更平缓。读这张图时，高边际需要同时问正例是否被抬升、负例是否被压低，以及相邻合法分支占用的概率质量。仅比较偏好胜率或较大的 margin 可能奖励压低整个有效区域。图中的趋势来自训练轨迹，不能当作针对固定线上评估集的因果归因，也没有说明最优 <span class="math-inline">$\lambda$</span> 对每层都相同。束搜索使用概率排序，熵稳定对分支覆盖有工程价值，但必须通过端到端候选实测才能量化。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 得到的判断与适用范围</h3>
+<p>CB-DPO 的主要贡献是把正负物品的偏好信号移动到共享前缀下第一次出现不同 token 的位置，并用单独的正例语言建模项稳定输出分布。对应的实验链路从随机替换和历史截短定位早层敏感性，再通过末端命中和真值前缀下逐层命中交叉检查。KuaiRand-1K 的相对改善清楚，KuaiRec 的整体差值较小且存在退化项。对于已有生成式召回链路，这篇论文最可迁移的是把“首个错误决策”“后缀完成能力”“最终物品效果”分别量化，再选择监督应落在哪一个共享上下文。</p>
+<ul>
+<li><strong>数据口径。</strong> 两个数据集分别使用观看比或多行为强正反馈，负对时间窗也不同。KuaiRand-1K 过滤内容弱物品，留下的条件更利于文本语义映射。原文没有为低活、低曝光、多语言及新鲜内容分别给出效果。</li>
+<li><strong>配对来源。</strong> 相邻时间或同一曝光时刻减少了时间偏差，但曝光非随机和点击选择仍会影响正负监督，首层负对与第二层负对的难度也可能不同。</li>
+<li><strong>保证范围。</strong> 单对偏好梯度对边际的一阶性质无法替代多对共享参数、全正例 NTP、大步优化和不同 beam 下的整体实测。chosen 分数、生成熵和排序后验需同时检查。</li>
+<li><strong>码本与系统。</strong> 结果来自固定的 BGE、RQ-VAE、两个主干及 trie 解码配置。论文未给出线上服务成本、跨码本版本迁移和批量分流表现。晚层有维持物品唯一性与覆盖的职责，缩短真实输出需另测目录 collision。</li>
+</ul>
+<p>此外，若把该方法移植到广告或电商，必须先核对负例能否和正例共享同一请求资格，尤其是候选可售、召回路由、去重和地理限制。否则早层纠正可能学到业务过滤差异，离线局部分叉变得更易分辨，却与用户偏好没有稳定关系。对上线迭代还要保留基线码本和目录快照，避免新旧 ID 对齐变化被误记成偏好优化收益。</p>
+<p>这也为工程复盘提供了诊断顺序。先固定相同用户和候选预算读完整命中，确认变化确实出现在原来困难的样本。再把这些样本还原到第一个不同的合法前缀，读正负条件概率。当局部目标进步但末端命中未改善，应检查 beam 剪枝和叶子选择，因为它们决定局部获益能否进入实际候选。涉及多条线上召回路线时，还要分别量化本路召回增量、合并去重后的增量，以及下游排序后的净变化。论文的分层实验提供了将这些结果进一步定位到具体码位的变量。</p>
+<h3 id="section-16">4.2 后续跟进</h3>
+<ol>
+<li>先固定 checkpoint、随机种子、负对、目录和 beam 宽度，做同一输入的 Base、普通 DPO、首层偏好以及首层偏好加 NTP 四组。同步记录目标路径在哪层被剪掉、完整 H@K、按层的 chosen 分数和熵，才能把收益定位到前缀覆盖变化。</li>
+<li>为按分叉位采样的每一层分开报告正负对规模、时间差、流量层级和物品流行度。用相同配对在真值前缀条件与自由解码下做重复种子比较，优先复验证据较弱的 KuaiRec。</li>
+<li>在另一种量化顺序和热门度不同的目录上复做随机与合法近邻替换对照，检查最早的两层是否仍然支配语义和实际行为。可预留固定开销的完整物品检索作为回放对照，避免用层级诊断替代最终候选预算和质量验收。</li>
+</ol></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
