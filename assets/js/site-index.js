@@ -121,6 +121,7 @@
     "./papers/recrsi-mechanism-discovery.html": "2026-11-04",
     "./papers/e-genrm-shopping-reward.html": "2026-11-04",
 
+    "./news/2026-12-02.html": "2026-12-02",
     "./news/2026-12-01.html": "2026-12-01",
     "./news/2026-11-30.html": "2026-11-30",
     "./news/2026-11-27.html": "2026-11-27",
