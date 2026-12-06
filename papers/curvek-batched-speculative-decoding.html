@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>CurveK：批量投机解码的吞吐曲线估计 | liuzhao09</title>
+<meta content="验证深度、动态草稿长度、vLLM" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / curvek-batched-speculative-decoding</p><h1 class="paper-title">CurveK：批量投机解码的吞吐曲线估计</h1><p class="paper-dek">验证深度、动态草稿长度、vLLM</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">验证深度</span><span class="tag">动态草稿长度</span><span class="tag">vLLM</span><span class="tag">2026-12-07</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>中国科学院大学；合作者阿里巴巴、中科院计算所、北京智源人工智能研究院</dd></div><div><dt>记录日期</dt><dd>2026-12-07</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 哪个草稿长度值得启用</a>
+<a class="toc-l2" href="#section-3">1.2 接受率的分母决定它能回答什么</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 位置接受概率和吞吐峰</a>
+<a class="toc-l2" href="#section-6">2.2 删失反馈及请求级平滑</a>
+<a class="toc-l2" href="#section-7">2.3 从深度状态估算曲线</a>
+<a class="toc-l1" href="#section-8">3. 实验结果</a>
+<a class="toc-l2" href="#section-9">3.1 三类负载与吞吐口径</a>
+<a class="toc-l2" href="#section-10">3.2 混合回放和到达率约束</a>
+<a class="toc-l2" href="#section-11">3.3 估计器、平滑与决策消融</a>
+<a class="toc-l2" href="#section-12">3.4 曲线神谕和固定最优对照</a>
+<a class="toc-l2" href="#section-13">3.5 调度开销与成本建模边界</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 部署判断与限制</a>
+<a class="toc-l2" href="#section-16">4.2 后续检查</a></nav><article class="article markdown-body"><h1>CurveK：批量投机解码的吞吐曲线估计</h1>
+<p>Guanghui Wang、Ting Ma、Zhiyong Yang、Zitai Wang 等。第一作者来自中国科学院大学，合作机构包括阿里巴巴、中国科学院计算技术研究所和北京智源人工智能研究院。arXiv v1 提交于 2026 年 12 月 3 日 UTC，列入 12 月 4 日美东公告，本次核验于北京时间 12 月 7 日。<a href="https://arxiv.org/abs/2612.05252">论文原文</a></p>
+<p>论文给出 vLLM V1 集成与实验配置。作者公开仓库本轮可访问，相关性能数字来自论文报告。<a href="https://github.com/Alibaba-VELLDEPTH/CurveK">CurveK 代码</a></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<p><strong style="color:#c2410c">投机解码的效率取决于草稿长度。批量服务中的请求共用一个长度，却有各自的接受形态。只观察某个长度的回报、草稿侧统计或聚合接受率，难以推断当前批在不同草稿位置的连续接受概率，也就难以知道哪一种长度真正把吞吐推到峰值。</strong></p>
+<h3 id="section-2">1.1 哪个草稿长度值得启用</h3>
+<p>一次标准解码步用大模型推进一个 token。投机解码让较便宜的草稿器先给出多个候选位置，再让目标模型在一次前向中并行验证。验证按前缀顺序生效，遇到首个拒绝时，后面猜对的孤立 token 也不能直接作为输出。能够兑现的价值是目标模型少执行若干轮，而不是草稿器独立生成了多少个字符。单条请求出现上下文转换、推理转入校验、代码生成转入自然语言等变化后，草稿与目标模型的分布一致程度也会改变。同样的候选长度，在一轮能一次跨越多个真实位置，下一轮可能只输出目标模型给出的基础 token，此外还要承担草稿前向和批验证的开销。</p>
+<p>一个固定长度部署时容易管理，却要付出三类错配。第一类来自任务，数学答案和自动补全存在连续、常见的局部模式，而对话回合和开放式写作的后续选择更分散。第二类来自设备与并发，长草稿增大每步工作量，串行的草稿时间与验证批变大后的算力压力共同决定代价。第三类来自批成员持续更替，一批里同时装着草稿很好、偶尔全接受以及很早就分叉的不同请求。即使入口流量构成不变，服务结束顺序也会改变存活请求的比例。这个变化发生在同一个持续批内，按部署时的固定字典为任务分配长度也可能过粗。</p>
+<figure><img alt="Figure 1 固定长度的实测最优项" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/1.jpg"/></figure>
+<p>Figure 1 每格是同一任务和批大小下反复扫固定长度得到的最佳长度，数字第二行标出约多少千 token 每秒，颜色指向图右长度刻度。GSM8K 在批大小八取四，批大小六十四取二。HumanEval 在批大小三十二仍取三，到八十降成二。LMSYS 在批大小四是长度一，批大小八是长度五。同是开放式输出，SpecBench-W 在批大小三十二的较好长度是四，到六十四是一个。较高并发未必保持单调变化，任务的接受形态与代价一起决定位置。这里用离线结果指出固定规则的困难，实时服务遇到新批时，眼下只有预排队列、上一轮反馈和当前硬件资源可用。若为了选长度对每一个新批都先试若干档，重复执行本身会消耗目标模型容量。事后最优格子主要用来量化配置漂移的代价。作者以 Appendix A.2 给出另一些固定扫描的数值，那里包括混合任务、AlpacaEval 和采样温度的组合，图中四行与那些矩阵的所有行无需一一对应。实用含义是找到等成本下的动态指标，再用固定全局长度和逐设置事后固定长度分别比较。</p>
+<h3 id="section-3">1.2 接受率的分母决定它能回答什么</h3>
+<p>BanditSpec、Nightjar 让不同草稿长度成为在线决策臂，反馈来自实际执行的那个长度。执行过长度三，能够看到它的产出和成本，但对同一批使用长度二或五会怎样，通常需要额外探索或设立假设。TurboSpec、OTF 则利用验证结果预测接受，选长时融合成本。另一些工作从草稿模型置信度、熵或额外训练的接受预测头入手，可以在生成草稿中途改变工作量。CurveK 关注已有目标验证反馈如何复用，控制器在验证步结束后为下一步选一个批共用长度。修改这部分不需要改变目标验证的数学规则，也不需要从头训练草稿模型。按请求分别选验证长度、并行执行多个草稿子块，以及为了延迟目标给部分 token 单独分配验证资源，属于不同的调度粒度。</p>
+<p>尤其容易误用的是只看首位置接受率，或只看上限长度下的平均已接纳深度。构造两个批作为对照就能看出信息缺口。一个批的请求常常接纳两步后就停止，另一个批的一半请求可以接受四步，另一半完全拒绝。若都用足够长草稿，两批接受深度的算术平均同为二。若改用长度二，前者仍平均得到两个草稿 token，后者只得到一个。首位置的接受概率也无法分辨其后各位置下降得多陡。优化所需的反馈应能对应不同候选长度之间的边际产出。直接把全批压成一个历史均值再截断会丢掉个体差异，先在请求级进行处理更贴近实际消费的前缀。</p>
+<p>CurveK 还引出反馈来源的工程区别。目标验证器提供的 accepted depth 是上步已经执行的长度以内的证据。过去的接受长度已被自己的决策截断，某轮全接受三个，只知道如果继续生成，其可接受的潜在前缀至少为三。模型的 draft logits 可以提早提供线索，验证反馈更贴近最终的目标判断，但只在被验证过的候选范围里可见。缺少这一层区分，就容易把估计器恢复到长草稿的行为误写成目标模型已验证了更多 token。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 位置接受概率和吞吐峰</h3>
+<p>每个请求有一个潜在连续接受深度。执行有限长度时，有效接纳数取深度和长度的较小者。对于整数深度，被接纳的 token 个数可展开为若干前缀事件之和，每一个事件表示足够长的一段开头全部通过。这就把从未观测的多个反事实长度，表达为同一组位置概率的累积。</p>
+<div class="math-display">$$
+p_j=\frac{1}{B}\sum_{i=1}^{B}\Pr(Z_i\ge j),\qquad
+L(k)=\frac{1}{B}\sum_{i=1}^{B}\mathbb E[\min(Z_i,k)]
+=\sum_{j=1}^{k}p_j .
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$B$</span> 是当前活动批中的请求数，<span class="math-inline">$i$</span> 是请求索引，<span class="math-inline">$Z_i$</span> 是草稿如果能够继续时与目标模型连续一致的潜在长度，<span class="math-inline">$j$</span> 是候选位置。<span class="math-inline">$p_j$</span> 表示当前批随机取一条请求，其前 <span class="math-inline">$j$</span> 个草稿位置均通过的概率；<span class="math-inline">$L(k)$</span> 表示选择 <span class="math-inline">$k$</span> 后每条请求的期望草稿接受数。<span class="math-inline">$p_j$</span> 单调不增，因为前 <span class="math-inline">$j+1$</span> 个通过必须先满足前 <span class="math-inline">$j$</span> 个通过。在推理中，行尾 EOS 和剩余输出上限也会影响真能兑现的进度，需要由引擎的正常输出边界处理。</p>
+<div class="math-display">$$
+R(k)=\frac{1+L(k)}{1+k c_r},\qquad
+c_r=\frac{c_{\mathrm{draft}}}{c_{\mathrm{verify}}},\qquad R(0)=1.
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$R(k)$</span> 是以常规解码一步为基准的吞吐代理；<span class="math-inline">$c_{\mathrm{draft}}$</span> 为平均一个草稿位置的代价，<span class="math-inline">$c_{\mathrm{verify}}$</span> 为一次目标验证的归一基准，<span class="math-inline">$c_r$</span> 是无量纲比值。分子中的一表示验证器在已接纳前缀以外给出的下一步，草稿拒绝的纠正或全接纳后的继续按常规验证逻辑处理。分母把目标步近似为一份固定工作，并按长度增加草稿成本。它给出可在线求值的目标，实际端到端计时还包括验证加工、队列、请求收尾和设备资源竞争。</p>
+<div class="math-display">$$
+R(k)-R(k-1)=
+\frac{p_k-c_r R(k-1)}{1+kc_r},\qquad
+k^\star=\max\bigl(\{0\}\cup\{k\in[K]:p_k\ge c_rR(k-1)\}\bigr).
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$K$</span> 为搜索上限，<span class="math-inline">$k^\star$</span> 是线性步成本下最右侧的最优长度。新位置只有在前缀全部接受的概率不低于前一步分数乘单位草稿成本时，才有正向或持平的边际收益。由于后续接受概率不会反弹到更高，一旦出现严格下降，在线性成本假设下之后无法重新进入上升区间。若使用随长度变化的实测成本表，峰值形态依赖各步成本，直接扫全候选更稳妥，不能套用线性证明来做提前停止。</p>
+<figure><img alt="Figure 2 从逐位置接受概率到吞吐峰" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/2.jpg"/></figure>
+<p>Figure 2 左侧横轴是候选位置，纵轴是整段前缀的接受概率，实测三种负载在第一个位置都相对较高，后面收益快速变薄。中间面板将位置概率累加为深度，柱形仍在长草稿处增长；把增量除以计算代价后，下方归一吞吐在第四个位置左右见顶。接受深度增长并不自动带来更快。右侧反例用同一个第一位置接受率构造两条曲线，橙色后段迅速衰减，峰在三；紫色保留较厚的后续接受尾部，峰在七。作者用另一个反例说明最大长度的均值也不足以给出这个峰。图里实测的局部位置概率曲线、单调性的数学推导和右侧示意构造扮演不同角色；它们说明怎样定义合适的反馈量，不能仅从示意右图断言某个任务的实际最佳长度。这个分析也不把预测正确长度本身当成最终 KPI，近峰平台上的相邻长度可能有几乎相同的实际吞吐。</p>
+<h3 id="section-6">2.2 删失反馈及请求级平滑</h3>
+<p>在真实服务中，下一步选择要滞后一轮使用验证结果。草稿和目标模型仍执行原有路径，控制器从验证反馈取每个请求连续接受的位置数。短草稿全过时未观测到右边界，若简单记录完整长度，请求在短长度下可能永远没有足够的证据提高自身深度估计。作者将仍有扩张空间的全接纳观测上调一个位置，形成带探索含义的近似。</p>
+<div class="math-display">$$
+Y_{t,i}=\min(k_{t-1},Z_{t,i}),\qquad
+\widetilde Y_{t,i}=
+\begin{cases}
+k_{t-1}+1,&amp;0&lt;k_{t-1}&lt;K,\;Y_{t,i}=k_{t-1},\\
+Y_{t,i},&amp;\text{otherwise}.
+\end{cases}
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$t$</span> 标记更新并决策的时刻，<span class="math-inline">$k_{t-1}$</span> 是上一轮实际执行的长度，<span class="math-inline">$Y_{t,i}$</span> 是验证器已经观察的深度，<span class="math-inline">$\widetilde Y_{t,i}$</span> 是送给状态更新器的代理深度。<span class="math-inline">$Z_{t,i}$</span> 的未观测尾部不回写为实际输出。加一只在所有草稿已通过且长度低于上限时触发，部分拒绝和顶长全过不增加。在高频切换任务的批中，代理会暂时乐观偏大，成本模型需要抑制无效的高长选择。</p>
+<div class="math-display">$$
+\mu_i^{(t)}=(1-\beta)\mu_i^{(t-1)}+\beta\widetilde Y_{t,i},
+\qquad \widehat Z_{t,i}=\mu_i^{(t)}.
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$\mu_i^{(t)}$</span> 是每条活动请求的深度状态，<span class="math-inline">$\beta$</span> 在零与一之间控制近期证据权重，第一笔真实反馈直接初始化该请求。已结束请求从状态中回收。默认 <span class="math-inline">$\beta=0.5$</span>，小值对异常观测稳健、变化响应慢，大值追踪快但会放大偶发全通过后的加一。没有任何已初始化请求时默认用长度七；只有部分请求先建立反馈时，曲线估计在已初始化的活动请求上聚合。连续推荐零会断开新验证反馈，伪代码默认十次连续零后用长度一探测，再继续按反馈更新。这个分支维持自适应能力，额外步成本也应计入线上统计。</p>
+<h3 id="section-7">2.3 从深度状态估算曲线</h3>
+<p>逐请求平滑深度本身是一个标量，CurveK 的关键信息来自保留整批的多个标量。计算候选 <span class="math-inline">$k$</span> 的得分时，要各自截断以后再聚合。这样能保留某些请求可走满、另一些早停的差别；工作量仍只是一组小规模的算术汇总。</p>
+<div class="math-display">$$
+\widehat p_{t,j}
+=\frac{1}{B}\sum_{i=1}^{B}
+\left[\min(j,\widehat Z_{t,i})-\min(j-1,\widehat Z_{t,i})\right],
+\qquad
+\widehat L_t(k)=\frac{1}{B}\sum_{i=1}^{B}\min(k,\widehat Z_{t,i}).
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$\widehat p_{t,j}$</span> 是长度从 <span class="math-inline">$j-1$</span> 增一后批平均代理接受进度，<span class="math-inline">$\widehat Z_{t,i}$</span> 可为 EWMA 产生的非整数，因此这个增量可落在零到一之间。增量望远镜求和得到 <span class="math-inline">$\widehat L_t(k)$</span>，程序可直接求右式。这里的 <span class="math-inline">$B$</span> 是参与估计的活动请求数量，存在初次进入而尚无反馈的请求时需要一致地使用实际纳入集合。把一次批均值提前求出再截断，会跨请求把短长度下无价值的额外深度算进去。该方法避免这一层损失，每个请求内用时间均值截断仍是近似。</p>
+<div class="math-display">$$
+\widehat R_t(k)=\frac{1+\widehat L_t(k)}{1+k c_r},
+\qquad
+\widehat k_t=\arg\max_{k\in\{0,\ldots,K\}}\widehat R_t(k).
+$$
+</div>
+<p><strong>符号解释</strong>　<span class="math-inline">$\widehat R_t(k)$</span> 是第 <span class="math-inline">$t$</span> 步对下一步吞吐的估计，<span class="math-inline">$\widehat k_t$</span> 是批共用长度。一次遍历候选的计算规模为 <span class="math-inline">$O(BK)$</span>，请求状态占 <span class="math-inline">$O(B)$</span>、候选分数另占 <span class="math-inline">$O(K)$</span>。直接代入实测逐长度成本查表也可保持此搜索结构。在模型冷启动或换硬件时，成本比例可以离线 profile，学习参数和实际投机接受校验仍用原有模型。作者在主结果中保留简单比例以便对比控制器，在附录专门量化固定比例的错配。</p>
+<div class="math-display">$$
+R_t(k_t^\star)-R_t(\widehat k_t)
+\le 2\bigl(\varepsilon_t(\delta)+J_t+\Omega_t\bigr).
+$$
+</div>
+<p><strong>符号解释</strong>　在原文参考集中条件下，上式以至少 <span class="math-inline">$1-\delta$</span> 的概率约束<strong>模型化目标</strong>上选错长度的分数损失。<span class="math-inline">$\varepsilon_t(\delta)$</span> 衡量有限请求状态带来的统计误差，<span class="math-inline">$J_t$</span> 为把请求内接受深度分布压成均值再截断后的 Jensen 差，<span class="math-inline">$\Omega_t$</span> 是平滑滞后、右删失和反馈策略变化等线上失配。对凹变换 <span class="math-inline">$\min(k,z)$</span> 而言，使用均值时可高估波动分布的截断期望。去掉跨请求压缩有针对性，却不意味着消除同一请求随上下文的波动。原文用批大小六十四取子样本的实验检查有限样本项，GSM8K 的最大曲线差从取八个状态的 0.214 降到取四十八个的 0.047，这是相对同一完整批估计的内部稳定性。这个上界没有隐含请求延迟，也没有把估计比例当作实测时间常量。</p>
+<h2 id="section-8">3. 实验结果</h2>
+<h3 id="section-9">3.1 三类负载与吞吐口径</h3>
+<p>主要对照放在同一 vLLM V1 管道。LLaMA-3.1-8B 与 Qwen3-8B 使用 A100，70B 的 LLaMA-3.3 在 A100 与 H20 上用四卡张量并行。主表草稿器为 EAGLE-3，附录换用 Medusa，属于另一个兼容性切面。单负载覆盖 GSM8K 数学、HumanEval 代码和 SpecBench-Mix 指令，附录还包含 AlpacaEval 与 LMSYS 对话。Vanilla 不执行投机；Standard SD 的固定长度在 LLaMA 和 Qwen 分别设为五和八。各动态基线与 CurveK 比较时共享相同服务路径，其常用长度上限为七。它们先在混合 trace 上按实测吞吐调定，再复用到单任务。固定 SD 提供一个部署常见配置，但与逐工况挑出的最佳固定长度需要另列。主表吞吐以实际 token/s 报告，三种子均值和标准差不等同于显著性检验。</p>
+<figure><img alt="Figure 3 随批大小变化的动态控制器吞吐" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/3.jpg"/></figure>
+<p>Figure 3 将批大小从四变化到八十，横轴是并发规模，纵轴是服务吞吐，左边是三负载平均，右三栏各有一个任务与多种动态控制器。批从小变大时，设备计算可摊、总吞吐上升，但从六十四到八十的边际收益已明显放缓。CurveK 在图中三项均维持领先，平均面板的 +11.7% 是图中所作的系列比较注记，和 Table 1 某个固定批或 Section 3.4 的强固定基线增益不应互用。HumanEval 图中 +14.2% 与 SpecBench-Mix 图中 +8.0% 也说明领先幅度依各自吞吐量和竞争对手而变。图只涵盖这个硬件和目标模型的贪心设置，且没有混入由于长度不合适而可能更快的常规解码对照。要读静态和常规基线，需要连同主表和混合 trace。若生产容量已有高批通量瓶颈，应该进一步追踪批内调度干扰，单看曲线低并发的相对提升可能高估高并发收益。</p>
+<figure><img alt="Table 1 固定并发下八十亿与七百亿目标的吞吐" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/4.jpg"/></figure>
+<p>Table 1 的上半每组按目标模型分，下半改按 GPU 分，所有行使用贪心、批三十二，显示三次均值与标准差。LLaMA-3.1-8B 的 GSM8K 取 2821.5±122.6 token/s，同一行最强动态对照 TurboSpec 为 2573.1±13.0，固定投机为 2471.9±44.6，Vanilla 为 1959.8±36.8。前两组相对差约 9.65% 和 14.14%，分母不同。CurveK 在 8B 的六行均为最高均值，作者跨这些行相对 OTF、TurboSpec 分别报告 8.5% 和 9.9%。Qwen3-8B 的 GSM8K 行，最接近的 Nightjar 是 3071.0，CurveK 3107.5，约 1.19% 并且重复离散有重叠。这个差距明显小于 LLaMA 同任务，适合看模型和草稿配合的影响。在 70B 的 A100 三行和 H20 三行，CurveK 均为最高均值。例如 H20 的 HumanEval 1472.5 对次高 OTF 1379.3。80 亿和 700 亿实验的卡数、每步代价和批内存都不同，表里不可以把不同模型的绝对 token/s 做无条件倍率比较。夜间压测若只保留最好行，也会遗漏同模型的吞吐和方差结构。</p>
+<p>Medusa 的附录对照给出草稿器可替换的一点证据。A100、LLaMA-3.1-8B、温度一的三单任务均值为 1843.58 token/s，高于同表 Bandit 的 1743.37，但它是 Medusa 族、相同伺服路径和所展示任务的均值。更换成并行草稿形态会改变验证树形和成本，新的模型族仍需要复测，也不能拿此均值和主表 EAGLE-3 的绝对数字归因给长度控制器。</p>
+<h3 id="section-10">3.2 混合回放和到达率约束</h3>
+<p>固定并发的回放将数学、代码、对话、长文摘要、检索问答和指令请求串在一条随阶段改变的轨迹上。固定并发实验限制同时存活的请求数，目的是看控制器面对混合分布的运算产出。对于到达率实验，则以随机流按给定请求速率提交，并用 TTFT 和 TPOT 同时判断一条输出是否达标，两者考察维度不同。</p>
+<figure><img alt="Table 2 混合流固定并发的端到端吞吐" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/5.jpg"/></figure>
+<p>Table 2 横向相同草稿器比较原始解码、固定草稿和动态控制，纵向列出十六、三十二、六十四和一百二十八四个并发点。十六时 TurboSpec 的 1508.05±20.21 略高于 CurveK 的 1501.66±6.76，幅度约 0.42%。三十二时 CurveK 的 2336.40±16.25 高于次佳 OTF 的 2231.58±35.94，约 4.70%。六十四时增长到 3027.86，相邻对照 OTF 为 2876.12。到一百二十八，CurveK 是 3360.04，Vanilla 已有 3246.23，固定投机反而只有 2911.19。固定投资在更高现代批下会把本可服务更多基础请求的设备执行资源交给低接受尾部。这里高并发相对 Vanilla 约 3.5%，附录的单模型各项结果不能用来预测混合部署如今有多大余量。若生产段看到投机吞吐率为负，需要单独确认是草稿路径的时延过高，还是候选类别进入长上下文阶段导致有效接受缩短。</p>
+<figure><img alt="Figure 7 混合轨迹中的相位与草稿长度" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/13.jpg"/></figure>
+<p>Figure 7 的 A 图把批步作为横轴，叠加 CurveK、TurboSpec、OTF 和本段最佳固定三作为参考，颜色带分隔负载阶段。B 图对同一时间轴显示验证器可见的平均接受深度，长文和对话段的低点与 A 图选长变短同期。C 图直接以阶段平均深度为横轴、平均选长为纵轴。代码密集点接近平均选长三，长上下文点接近 2.4。这里观测的是 CurveK 执行选长之后、被当前选长截断的深度，两轴相关有同时由输入分布和执行长度产生的成分。它支持自适应确实会随混合阶段变化，单张相关散点无法区分选长改动和输入构成变化的因果贡献。复现可以固定同一请求串与随机种子，在不同调度器下收集 accepted depth、已选 <span class="math-inline">$k$</span>、输出长度、阶段组成和实际算力利用率，再对同样区间取差异。短草稿全接纳时还要记录原始 accepted depth，别把内部续探代理当作验证器实际深度。</p>
+<figure><img alt="Table 3 混合随机到达的紧宽服务约束表现" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/6.jpg"/></figure>
+<p>Table 3 的紧约束要求 TTFT 不超过一秒、TPOT 不超过约 22.8 ms；宽约束分别为两秒和约 45.5 ms，TPOT 阈值以常规单请求中位数为基准。两者同时满足记为达标，附录的分母为所有提交请求，失败也计入违约。看前两行，要求在对应速率以及更低被测速率上都达到 90%，CurveK 的紧目标从 Vanilla 的 7.5 req/s 提到 10 req/s，与 BanditSpec 并列。宽目标是 12 req/s，与 Vanilla 并列。看后两行的同负载点，在 12 req/s 下 CurveK 紧目标仅有 61.7%，虽高于次名 OTF 的 53.7%，离 90% 仍远。宽目标时 Vanilla 92.2%、CurveK 91.4%，常规解码更高。把这两行一起读，才知道是哪条延迟预算出现改善、是否足以承诺更高入口流量。TPOT 概括请求输出速度，但不反映所有 token 间抖动。附录 Figure 8 与 Figure 9 另用批大小除吞吐近似 TPOT 作 Pareto 图，近似量不等于这张表对流式请求实际统计的 TPOT。上线验收需看两个延迟指标的联合分布，尤其排队压力下短请求可有不同体验。</p>
+<h3 id="section-11">3.3 估计器、平滑与决策消融</h3>
+<figure><img alt="Table 4 固定成本条件下的选长与估计器消融" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/7.jpg"/></figure>
+<p>Table 4 分两组。第一组是直接按深度选长、根据草稿置信度估算接受和先将批深度归并为一个均值，第二组改变历史表示或关闭完全接受后的延续试探。作者把置信度与均值方法放入同成本和曲线最大化路径，重点比较可用信号；DirectDepth 则额外取消依据吞吐最大化，保留验证反馈历史信息。LLaMA 的 GSM8K 行，DirectDepth 2627.2、Confidence 2445.7、MeanDepth-K 2674.2，完整 CurveK 2821.5。Qwen 的 HumanEval 行对应 2538.0、2345.3、2521.1 和 2672.0。MeanDepth-K 与完整方法在六项均值差约 6.8%，机制差在截断顺序。全通过处理、成本打分和请求状态不是同一个部件，直接把两个差额相加会忽视它们共同影响接受数据的分布。置信度在草稿生成时有更早信号，它与目标的匹配关系是拟合问题。在本表相同路径下用 verifier 反馈估计更有效，不能据此排除专门训练的置信头或更丰富草稿分数共同提供价值。</p>
+<figure><img alt="Table 10 全通过的延续代理对照" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/12.jpg"/></figure>
+<p>Table 10 对 Table 4 的第二组给出单独的增益，益处的分母是使用逐请求深度但关闭延续代理的变体。L-HumanEval 用 2656.0 对 2403.9，约 10.5%；Q-SpecMix 用 2600.8 对 2379.9，约 9.3%。六项均值从关闭延续时的 2450.7 到 2688.8，约 9.7%。History seq. 六项平均 2388.7，维护更完整的逐位置历史在短序列近期反馈稀薄时可能导致较高波动。延续代理让短草稿全接纳时有机会向更长状态移动，但分布和成本更换后也可能过度试探，因此应监控续探发生的频次、之后实际通过多少步和回落时延。该表仍然是在固定模型、数据和上限的小型对照，没有测量在完全不同的失败率下探测造成多少服务延迟。</p>
+<figure><img alt="Figure 4 下一步接受深度的平均绝对误差" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/8.jpg"/></figure>
+<p>Figure 4 的四个柱组均取 70B、A100 和批三十二，纵轴是下一步已观察平均接受深度与估计值之间的 MAE，单位是 token。两种方法读取过去验证，区别是历史先在个体还是大批层面压缩。GSM8K 由 0.420 降为 0.350，HumanEval 由 0.488 到 0.404，SpecMix 由 0.435 到 0.377，AlpacaEval 由 0.393 到 0.312。这里降低的是深度预测误差，训练和任务质量都没有拿来当分母。误差下降能提供排序曲线的输入线索，但在最高两种长度几乎并列时不保证稳定选中其中一个。反过来，数值上近似等价的长度即便交替也可能保持吞吐。验证可见深度已由动作决定，表中 MAE 不直接检验任意更长草稿的反事实结果。若用户想部署按请求定长度，要审计预测误差在新请求占比高的情形是否仍小。</p>
+<figure><img alt="Table 5 指数滑动参数敏感性" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/9.jpg"/></figure>
+<p>Table 5 每行一个模型与任务，列出平滑更新参数从 0.1 到 0.9 的吞吐。默认 0.5 在 L-SpecMix、Q-GSM8K 和 Q-SpecMix 三行列最高。L-GSM8K 点估计则由默认 2821.5 变为 0.7 下的 2923.3，三次离散为 122.6 和约 118.5；L-HumanEval 在 0.3 时达到 2698.75，默认是 2656.0。极端的 0.9 跨这几行大多更差，高权重放大上一步单点以及续探产生的小偏差。这组数字适合支持统一默认兼顾不同负载，难以证明参数之外所有项的因果变化。当 batch 更替速度特殊，例如一次性涌入一长批或仅服务低并发请求时，平滑所需的有效观测次数不同。按时间变化监控停止探测以及重新加长耗费的步数，比只观察整体吞吐均值更能定位参数问题。调参时也应预留另一条混合 trace 检查能否迁移。</p>
+<h3 id="section-12">3.4 曲线神谕和固定最优对照</h3>
+<figure><img alt="Figure 5 相对可见全深度曲线神谕的损失" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/10.jpg"/></figure>
+<p>Figure 5 每个面板给一个负载，从不同并发得到的完整深度轨迹构造参考曲线，柱越低，估出的选长距离每步参考吞吐峰越近。GSM8K 的均损从 B=16 的 3.3% 降到 B=80 的 1.9%；HumanEval 从 3.5% 升到 5.3%；SpecBench-Mix 在 2.9% 至 3.6%。增加批可能减轻有限样本波动，但分布变化、反馈滞后和成本错配也在变，不能由 GSM8K 趋势得出大批全部更准。所用分母是第三方事先收集全长验证的逐步最佳代理分数，含有线上控制器拿不到的未来状态，平均损失按步聚合，和一条生产 trace 的壁钟时间不同。附录对峰值发生变化和不变的步再切分，前者约保留 96.21%，后者 97.68%，说明步级环境变动有可见滞后。用相对代理来诊断选择合理性时仍应该保留真正引擎计时数据。</p>
+<figure><img alt="Table 29 同一完整轨迹上的反馈删失回放" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/16.jpg"/></figure>
+<p>Table 29 在批十六与六十四的三任务共六个条件中，给同一离线见证轨迹上两个控制器：一个可更新完整深度，另一个自行选择长度，只能用截断反馈和一格的猜测更新。后者的平均参考峰值分数保留率 95.6%，前者 96.2%，差 0.6 个百分点。HumanEval 在批六十四是 93.9% 对 94.2%，SpecBench-Mix 同批是 96.5% 对 97.4%，最大差 0.9 个百分点属于这个切面。控制两边共用轨迹和名义成本的好处是隔离反馈删失，代价是真正部署中自己的选长会改变请求推进状态和后续并发结构，离线共享轨迹未纳入这种反作用。两列都在神谕最优曲线下有损失，反馈是否完整与控制器一步未来不可见是两个误差源。该测量没有引入真实延迟或端到端成本，不宜把 95.6% 解作线上吞吐达到最优服务系统的这个比例。</p>
+<figure><img alt="Figure 6 聚合设置的固定长度与动态控制实测吞吐" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/11.jpg"/></figure>
+<p>Figure 6 横向从常规解码零到固定七，纵向是贪心与采样合计四十二设置的平均吞吐，红点是合并后的 CurveK。整体固长峰接近二到三，七明显落后。作者把贪心和采样拆开，按各二十一个工况共享同一最佳固定长度，贪心选三、采样选二。曲线控制的平均吞吐分别高 2.37% 与 1.97%，胜 17/21 和 15/21。若每个工况都在相同评估数据上扫满七个长度再事后选 best fixed，贪心只高 0.41% 且胜 14/21，采样低 0.76% 且只胜 8/21。每个设置事后挑的基线知道未来负载，属于强参照；同时其试验说明动态控制并没有完整取代固定调参的高点。即使在作者案例，错误静态长度相对本工况最佳可浪费较多吞吐，问题也可由高复用的配置缓存部分弥补。服务规模扩大时应对覆盖面、调参次数和实际运营成本分别给账。</p>
+<h3 id="section-13">3.5 调度开销与成本建模边界</h3>
+<figure><img alt="Table 20 CPU 每次决策耗时" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/14.jpg"/></figure>
+<p>Table 20 的横列三个批大小，纵向是控制器，数值是每次选长调用占用 CPU 的平均和标准差，单位为微秒。CurveK 在批八、三十二、一百二十八分别是 48.9、53.7 与 75.8 μs。对照方法在表中约为 2 至 8 μs，较轻且随批变化不多。逐请求截断加候选遍历使开销增加，作者以 30 ms 左右验证步作参照，53.7 μs 约为 0.18%。这个分母来自 A100 及其模型路径。更快的小模型、工作在边际上受 CPU 限制的集群或每 GPU 分开调度的多实例有不同分母。应把调度进程自身使用的 CPU 时钟、事件回调延迟与 GPU 验证时长分列，再量真实服务的节省。若 CPU 选择时间接近目标模型步的优化收益，可以把状态汇总与真正选长分别计时，确认瓶颈在 Python 调度、状态查找还是同步。实现还需要在请求完成时清走状态，以防拒绝或中断的旧请求长期污染接受统计。</p>
+<figure><img alt="Table 23 步成本实测及三个口径的最优长度" loading="lazy" src="../assets/images/curvek-batched-speculative-decoding/15.jpg"/></figure>
+<p>Table 23 按批大小和任务列出 CUDA events 测到的归一化步成本，草稿和验证的中位数相加，并以长度零的目标时间归一化。固定比例 0.08 在长度七给 1.56；短 GSM8K 批八实测 1.89，批三十二 2.30，批八十 3.62，末点推回等效比例约 0.37。长 CNN/DailyMail 在批八十是 3.59，等效比例同样约 0.37。短任务批八十下，固定成本选长四，实测成本选二，端到端扫出二；长任务批八十，三者分别是三、零、二。后者揭示用真实单步成本改进模型仍不是精确预测，因为 batch 满载条件下的步时间和整个服务流含尾段、prefill 或其他调度阶段。该对照说明实际过量草稿不能全部归咎于接受模型，profile 的相对成本在高并发下也可能低估设备工作。按批级别和长短上下文追踪实测成本能先识别主要失配，随后再判断是否值得为不同请求子批选择不同长度。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 部署判断与限制</h3>
+<p>CurveK 提供的是从既有目标验证返回中提炼足够的分布信息，供下一步复用的方法。逐请求平滑深度、候选内截断、批内曲线极值和测定的相对成本组成一个小型闭环。其证据强点是固定同一引擎和模型后，能同时读到跨模型吞吐、混合相位行为、到达率压力、估计器消融和 CPU 开销。线上评审应重点测哪类配置值得多一个动态策略，而非拿最大的单行收益作为容量预测。</p>
+<ul>
+<li>第一，最关键的成本近似仍会因批和设备饱和而失真。验证并行不能视为在每个长度下耗时不变，表中高批量的实测步成本足以改变推荐长度。加上 GPU 与 CPU 的复合调度，实测成本表也只是狭义代理。</li>
+<li>第二，截断状态来自上一步动作，完全通过只给出已观测前缀下界。保守时可能维持过短草稿，乐观续探阶段可能暂时浪费计算。零探针增强可观测性，仍要付出探索代价。</li>
+<li>第三，单批共用长度有实现优势，也会在异质请求上牺牲精细化。对于同批同时包含大量长文与高接受代码请求的服务，若可用子批拆分或请求级长度，需和 CurveK 直接比较额外重组与验证成本。</li>
+<li>第四，评测覆盖 A100、H20 及有限目标和草稿器，很多对照只有三次重复。随机到达混合流是实验 trace，对真实 SLO、低延时端、失败与超时恢复的迁移仍需同机验证。</li>
+<li>第五，吞吐、相对曲线峰值和请求达标率是不同证据。宽 SLO 的同流量点 Vanilla 更高，说明对提高实际达标吞吐的判断需保留负例和绝对 SLA 目标。</li>
+</ul>
+<h3 id="section-16">4.2 后续检查</h3>
+<ul>
+<li>在同一 vLLM 版本、引擎配置、GPU 和流量回放上比较常规、静态全局、逐工况预先固定以及动态控制，保持生成条件一致，分别记录单批输出 token/s、TTFT、TPOT、错误和超时。优先看低批混合、接近峰值的高批和任务比例突变三个切面，可观察收益由哪个区间贡献。</li>
+<li>导出逐步的请求数、草稿长度、未初始化状态数和实际验证深度，同时用 CUDA event 记录长度与设备时间。遇到吞吐下降先用完整 trace 诊断估计误差、成本偏差和变长响应；这个区分影响修复是调 EMA、增补成本表或关闭投机。</li>
+<li>以真实队列选一条观察期和一条独立验证期，在相同成本分母上选 β、K 和试探节奏。再比较线性成本和测定查表，特别关注高并发时的请求尾部延迟，以及零草稿模式恢复后是否引入持续性抖动。</li>
+<li>长短流量分布差异较大的部署可额外跑子批估计对照，保持有效 batch 和服务目标一致。将子批调度、草稿开销和可能的吞吐改善按阶段拆开，量化请求级长度控制还剩多少空间。判断划分是否有价值时，还可以对稀少类型的新请求单独验收，避免一个大批里主体请求的收益遮住小群体显著的延迟损失。每种调度都维持相同的总算力和输出规则，报告在两类 SLO 下可维持的请求到达率，并给出各档的达标率。</li>
+</ul></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
