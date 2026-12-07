@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>BAD｜生成式推荐的回溯自回归解码 | liuzhao09</title>
+<meta content="生成式推荐的回溯自回归解码" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / bad-backtracking-generative-recommendation</p><h1 class="paper-title">BAD｜生成式推荐的回溯自回归解码</h1><p class="paper-dek">生成式推荐的回溯自回归解码</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">SID</span><span class="tag">冻结主干</span><span class="tag">解码</span><span class="tag">2026-12-08</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>浙江大学；阿里巴巴、杭州城市大学</dd></div><div><dt>记录日期</dt><dd>2026-12-08</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 从物品排序变成路径搜索</a>
+<a class="toc-l2" href="#section-3">1.2 为什么错在前两级</a>
+<a class="toc-l2" href="#section-4">1.3 改哪一层才能维持服务结构</a>
+<a class="toc-l1" href="#section-5">2. 方法</a>
+<a class="toc-l2" href="#section-6">2.1 从前向分布到局部回溯</a>
+<a class="toc-l2" href="#section-7">2.2 冻结骨干训练回溯头</a>
+<a class="toc-l2" href="#section-8">2.3 用平稳占用量改写束搜索分数</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 数据范围、拆分与指标</a>
+<a class="toc-l2" href="#section-11">3.2 主结果与早期错误</a>
+<a class="toc-l2" href="#section-12">3.3 与已有训练目标叠加</a>
+<a class="toc-l2" href="#section-13">3.4 学习目标、负例权重与结构容量</a>
+<a class="toc-l2" href="#section-14">3.5 显式模拟、训练成本与推理时间</a>
+<a class="toc-l2" href="#section-15">3.6 工业离线与线上分流</a>
+<a class="toc-l1" href="#section-16">4. 总结</a>
+<a class="toc-l2" href="#section-17">4.1 证据与适用条件</a>
+<a class="toc-l2" href="#section-18">4.2 局限与优先验证</a></nav><article class="article markdown-body"><h1>BAD｜生成式推荐的回溯自回归解码</h1>
+<p>浙江大学的 Zhe Li、Weiqin Yang、Bohao Wang 等与阿里巴巴、杭州城市大学合作，在生成式推荐的语义 ID 解码中加入可独立训练的回溯头。arXiv v1 于北京时间 2026 年 12 月 5 日提交，12 月 7 日美东公告。本轮未核验到独立代码或项目页。<a href="https://arxiv.org/abs/2612.07775">论文入口</a></p>
+<p><strong style="color:#c2410c">生成式推荐逐个生成物品的离散 token。解码一旦在前面选错 token，后续就只能延伸那个错误前缀，真实目标物品变得不可达。实测中，这类错误频繁出现在第一个 token 上。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 从物品排序变成路径搜索</h3>
+<p>传统序列推荐接收用户最近交互过的物品，用序列编码器估计下一件物品的相关性。系统可以用向量相似度从大候选空间召回，再给已召回的候选单独打分。生成式推荐换了一种索引接口。它先给物品分配由若干离散 token 组成的语义 ID，然后让模型直接从用户历史生成这一串编码。训练样本的输入还是历史，监督仍是下一次观测交互，变化主要出现在模型输出和候选搜索的组织方式。模型生成的对象是目录里的键，最后还需要把合法的键映射回物品。</p>
+<p>语义 ID 的构造通常从文本等侧信息生成连续向量，再逐级量化。较早的编码可被许多物品共享，后续编码逐步区分这些物品。冷门物品在自己交互有限时，仍能通过共享前缀借用相关内容的监督。但是共享也使候选叶子依赖路径。生成到同一个节点后，只能扩展该节点下可用的几个子节点。对于实时目录，训练数据中的物品集合、构造前缀树用的物品集合、服务时允许曝光的物品集合还可能变化。目录过滤能够阻止生成非法键，但它无法把路径已经偏离的合法键改回用户实际要找的物品。</p>
+<p>这和独立物品分数存在实质的搜索差别。独立打分时，是否保留一件物品取决于它自己的分数与其他物品的比较。前缀树中，一群物品会共享部分搜索命运，一个错误的高层决定体现为整个正确子树失去后续扩展机会。反过来，错误分支里的后续 token 即便逐个匹配概率很高，也只说明模型对这个错误分支内部的延伸很有信心。前缀粒度越靠前，遗漏的潜在物品家族通常越大。推荐系统里属性相邻但用途不同的物品容易形成可混淆的兄弟分支，单看最后生成 token 的置信度很难定位责任。</p>
+<p>训练与服务对前缀的来源也不同。通常使用真实前缀做教师强制，每一步学习历史和这个正确前缀条件下的下一 token。服务用模型自己从空前缀走出来的中间状态。前向模型可准确学习常见模式，仍可能给错误分支很高概率。把 beam 的宽度增大可延迟剪枝，但代价是要给更多节点做网络前向和合法性检查，并受扩展与候选总数约束。只观察最终召回率还会把目录覆盖、分词质量、父前缀遗漏、同一叶子排序几类误差混在一起。BAD 的主要介入点是前缀还在 beam 里时的兄弟 token 打分。</p>
+<h3 id="section-3">1.2 为什么错在前两级</h3>
+<figure><img alt="Figure 1：首 token 错误使目标子树不可达" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/1.jpg"/></figure>
+<p>Figure 1 用蓝色画已选择分支、粉色画目标路径。图中根节点对三个孩子的分数依次为 0.55、0.15、0.30。若只按最高前向分数选孩子，解码进入蓝色的 a1。后面即使选到了和目标路径相同的局部 token 名称 b2 与 c4，蓝色序列仍以 a1 开头，粉色目标则以 a3 开头。相同拼写的后两级 token 出现在不同父节点下，对应不同物品。两条线在树上的关系解释了首步误选为何无法靠后续分数自然补回。图上的超过八成来自引言所述的 Amazon 数据与代表性生成模型的经验观察，原文没有提供覆盖所有系统的首步错误率。图也没有显示 beam 的完整保留列表，不能据此认定最高分分支一错，正确前缀在所有宽度设置下都已掉出 beam。对于多分支搜索，目标仍存活与当前首选 token 是否正确是两个应分开计数的事件。工程回放可以记录目标前缀 rank、被剪枝层级和最终叶子 rank，将哪一级受益落实到请求层面的可比日志。这个区别也影响成本解释，同样的首选准确率变化，在窄 beam 和宽 beam 上对叶子可达性的作用可能不同。</p>
+<p>公开结果用前两个生成 token 是否与真实 SID 开头相符作为中间指标。这个指标对应具体机制，位置比整条 SID 的 Hit 更早。但它只回答生成开头有多少次贴近标注路径。下一次观测交互是单个正例，和用户可能接受的相关物品集合不同。同一请求里拿到别的合理商品，对离线单一真值是失误，在业务上未必是坏曝光。相应地，目标前缀命中改善能够作为定位证据，仍需结合最终 Hit、目录覆盖和新鲜商品样本来判断收益来源。若样本存在同路径热门物品很多的情形，高层纠偏后还能否把目标叶子从同簇物品中挑出来，取决于后面几级的分数。</p>
+<h3 id="section-4">1.3 改哪一层才能维持服务结构</h3>
+<p>已有改法分别动索引、动骨干训练和动搜索。动索引可加入协同信息、调整码本分布和热门 token 集中度，改变物品在哪些兄弟节点上竞争。动骨干训练可增加排名正则、按前缀难度分配损失，以改变基础前向概率。搜索侧也可加入协同先验、信息量或过程奖励，对 beam 中路径重新筛选。共同目标是把真实目标带到可达的前沿，但更换码本使目录和历史表征发生联动，训练策略更换也可能要重做骨干验证。已有服务通常已经在固定大小的张量中同步展开父候选，因此逐条试探、动态回退带来的不规则控制流，本身就是需要管理的成本。</p>
+<p>作者考虑过显式地让验证器决定是否撤销本次 token。若高分错误 token 反复被抽中，每次判断又都拒绝它，某些请求便需要多次重新采样。还有一个区别是显式模拟的接受条件依赖随机过程，路径长度由运行时决定，固定步数并行难以整齐对齐。因此 BAD 把求证的对象限制为当前父节点可走的孩子，利用原骨干状态并行产出一组拒绝概率，再解析改写一次步分数。这里的局部校正和长文本推理中的轨迹编辑只在“另设一个判断信号”上相近。推荐任务有目录前缀树、合法下一 token 集以及短且固定的 ID，论文的推导依赖这些结构。对于开放文本，还要解决候选集合、终止和语义等价问题，不能直接把目录里的标注误差模型当成通用文本验证器。</p>
+<p>更直接的验证对象是候选集中的那些“前向较高，真实路径却走另一支”的节点。如果这些错例集中，额外头有机会从同一前缀状态中学习前向多分类目标没有细致刻画的拒绝信号。如果错误主要来自目标根本未入目录、编码太粗、兴趣突然改变或者候选束在入口就被规则截断，局部调分的杠杆会变小。原论文据公开数据前缀结果和工业召回论证方法有效，在上线前分清这些失误类型，可以解释具体业务为何受益或为何没有复用论文增幅。</p>
+<h2 id="section-5">2. 方法</h2>
+<h3 id="section-6">2.1 从前向分布到局部回溯</h3>
+<p>设历史物品编码拼接为 <span class="math-inline">$X$</span>，目标编码为 <span class="math-inline">$y$</span>。先按原有生成式推荐方式训练骨干，在整个词表上以真实前缀监督下一 token。原论文式（1）和式（2）描述了该入口。</p>
+<div class="math-display">$$
+p_\theta(y\mid X)=\prod_{t=1}^{T}p_\theta(y_t\mid y_{&lt;t},X).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\theta$</span> 为生成骨干参数，<span class="math-inline">$T$</span> 为 SID 长度，<span class="math-inline">$t$</span> 为当前步，<span class="math-inline">$y_{&lt;t}$</span> 为此前缀，<span class="math-inline">$y_t$</span> 为新 token。序列分由各步分数相乘，因此第一步拉开的差距会一路传给后续步骤。Beam 维护多条有希望的前缀，已剪掉的前缀不会出现在下一步计算中。</p>
+<div class="math-display">$$
+\mathcal{L}_{\rm forward}=-\sum_{(X,y^\ast)\in\mathcal D}\sum_{t=1}^{T}\log p_\theta(y_t^\ast\mid y_{&lt;t}^\ast,X).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal D$</span> 为样本对，星号表示实际下一个物品的编码，<span class="math-inline">$y_{&lt;t}^\ast$</span> 为教师强制时使用的真实前缀。这个目标分别提高每步正确 token 的多分类概率，模型完成训练后成为 BAD 的冻结输入。前向训练和回溯训练分阶段，使新头看到的误选倾向和服务中同一版本的骨干一致。</p>
+<figure><img alt="Figure 2：冻结骨干、显式回退与平稳分布" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/2.jpg"/></figure>
+<p>Figure 2 左栏把训练的数据流画成两条并行分支。底部历史及目标编码进入同一个生成骨干，生成头取它的最终层状态并用 softmax 给候选前向分，另一支把同一状态送入带激活的回溯头，以 sigmoid 分别估计每个 token 被退回的可能性。冻结符号出现在骨干与语言模型头，暖色可学习符号在回溯头。两头对同一组菱形 token 回答不同问题。前向头把它们放在同一个词表竞争中，回溯头判断某个合法孩子会否偏离所标注路径。图右上面的显式轨迹画出一段被舍弃的局部路径，候选被拒绝时回到相同父前缀，下一次重新选择的计算步可能不同。这个做法在单请求上容易理解，在批量束搜索中却会让不同前缀需要不同次数。右下的做法由相同的前向选择和回溯概率进入解析解，图上的判别结果直接用于同步扩展。它保留现有候选树和 beam 宽度，调整每个孩子被扩展和保留的分值。因而一个被早期剪掉的父前缀依然无法访问，收益来自此前的评分校准。这也给出实现检查顺序。训练须先验证冻结权重与两头输入是否等同，服务须检查每个父节点的合法孩子集合、裁剪顺序与回溯分数是否对齐。若缓存或稀疏化使一部分孩子根本没有算分，结果还会受预剪枝影响。三栏示例展示的是流向和选择过程，概率示例不应反推部署环境所用的阈值。图片区分的出发点是同步计算预算。只要可以在一次头计算中取到所有合法候选的输出，再统一归一化，增加某个请求的回溯置信度不会让它比同批其他请求多做一次随机试样。</p>
+<h3 id="section-7">2.2 冻结骨干训练回溯头</h3>
+<p>论文式（3）的回溯头是隐藏维度 256 的两层感知器。它从原解码器最后一层取状态，每个词表位置得到一个独立拒绝概率，随后只读取合法孩子位置。由于各分量使用 sigmoid，所有孩子的拒绝概率没有总和为一的约束。</p>
+<div class="math-display">$$
+\boldsymbol q_t=\sigma\!\left(W_2\,\operatorname{GELU}(W_1h_t+b_1)+b_2\right),\qquad q_v=[\boldsymbol q_t]_v .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$h_t$</span> 为最后一层解码状态，<span class="math-inline">$W_1,b_1,W_2,b_2$</span> 为回溯头参数，<span class="math-inline">$\operatorname{GELU}$</span> 提供非线性转换，<span class="math-inline">$\sigma$</span> 将各个输出映射至零到一之间，<span class="math-inline">$q_v$</span> 为词表孩子 <span class="math-inline">$v$</span> 的分量。同一前缀状态可以一次向量乘法给所有词表位置产生输出，不需要为每个孩子额外运行整个解码器。</p>
+<p><strong>在真实父前缀下学习拒绝，主干参数保持冻结。</strong> 对一条只标注下一个物品的训练样本，真实目标 token 是这一层唯一应保留的孩子，其余合法兄弟属于负例集合 <span class="math-inline">$\mathcal N_t$</span>。式（4）将前向模型对负例的偏好转成训练权重，式（5）保留一定均匀分量。</p>
+<div class="math-display">$$
+u_v=\frac{p_v^\beta}{\sum_{w\in\mathcal N_t}p_w^\beta}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$u_v$</span> 是纯前向偏好得到的负例权重，<span class="math-inline">$p_v$</span> 和 <span class="math-inline">$p_w$</span> 是冻结骨干给负例 <span class="math-inline">$v$</span> 和 <span class="math-inline">$w$</span> 的前向分，<span class="math-inline">$\beta\geq 0$</span> 控制对高分兄弟的集中程度，分母只在合法负例上求和。若有多个高分错误分支，它们共享有限的训练权重。低前向分的兄弟仍可能在某条 beam 路径上出现，因此算法另加均匀权重。这里的指数不会改变正例标签，作用在负例内部的训练资源分配。</p>
+<div class="math-display">$$
+\omega_v=\frac{1-\lambda}{|\mathcal N_t|}+\lambda u_v,\qquad \sum_{v\in\mathcal N_t}\omega_v=1.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\omega_v$</span> 为最终负例系数，<span class="math-inline">$\lambda$</span> 决定前向倾斜与均匀分布的比例，<span class="math-inline">$|\mathcal N_t|$</span> 为负例个数。只有唯一合法孩子的前缀没有负例，分母随之没有定义。若复现，需显式检查空集合分支并验证实现处理方式，论文式子没有展示该边界条件的程序写法。</p>
+<div class="math-display">$$
+\mathcal{L}_{\rm backtrack}
+=\sum_{(X,y^\ast)\in\mathcal D}\sum_{t=1}^{T}
+\left[-\log(1-q_{y_t^\ast})-\sum_{v\in\mathcal N_t}\omega_v\log q_v\right].
+$$
+</div>
+<p>符号解释：<span class="math-inline">$q_{y_t^\ast}$</span> 是目标 token 的拒绝概率，<span class="math-inline">$q_v$</span> 为非目标合法兄弟的拒绝概率。第一项让目标容易保留，第二项把错误路径标成应拒绝。负权总和定为一让两类具有相等的总系数，实际梯度仍受预测和置信度影响。由于采负例时沿真实路径，模型所见主要是正确父节点下可能走错的孩子。已经进入错误父节点时，所有孩子都不可能接回真实 SID，论文没有让训练逐条覆盖这类模型自行生成的前缀。这个输入差异值得在回放中按实际 beam 深度诊断。</p>
+<h3 id="section-8">2.3 用平稳占用量改写束搜索分数</h3>
+<p>在父节点 <span class="math-inline">$f$</span> 与合法孩子之间建立星形链。每步从父状态选孩子，孩子可以留在自己的状态或回父节点。式（7）定义一步转移，式（8）通过流量平衡给出占用量。式（7）把合法孩子上的 <span class="math-inline">$p_v$</span> 当作总和为一的转移分布，复现需要明确词表 softmax 和合法候选归一的顺序。</p>
+<div class="math-display">$$
+P(f\to v)=p_v,\qquad P(v\to f)=q_v,\qquad P(v\to v)=1-q_v.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$P(a\to b)$</span> 是离散链从状态 <span class="math-inline">$a$</span> 到 <span class="math-inline">$b$</span> 的一步概率，<span class="math-inline">$v$</span> 是当前父前缀下的合法 token。孩子之间没有直接转移，下一个不同孩子须经过父节点。留在孩子上的概率增大，就给该状态更长的预期停留时间。不等同于多步真实生成，所有状态都对应同一次扩展的局部节点。</p>
+<div class="math-display">$$
+\pi_f p_v=\pi_v q_v,\qquad
+Z=1+\sum_{w\in\mathcal C(y_{&lt;t})}\frac{p_w}{q_w},\qquad
+\pi_f=Z^{-1},\quad \pi_v=\frac{p_v/q_v}{Z}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\pi_f$</span> 是父状态长期占用概率，<span class="math-inline">$\pi_v$</span> 是候选状态长期占用概率，<span class="math-inline">$\mathcal C(y_{&lt;t})$</span> 是当前父前缀的合法集合，<span class="math-inline">$w$</span> 遍历所有孩子，<span class="math-inline">$Z$</span> 将包括父状态在内的质量归一。式（8）基于链所需的正概率和连通条件。直观上，频繁进入且少退回的孩子占用更多。极小的 <span class="math-inline">$q_v$</span> 既可能把真实目标抬起来，也可能放大回溯头过度自信的错误，因此低精度服务中需要专门核对下界和数值稳定性。</p>
+<div class="math-display">$$
+\widetilde p(y_t\mid y_{&lt;t},X)=\pi_{y_t}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\widetilde p$</span> 是式（9）用于代替前向因子的改写分数，具体取孩子的平稳质量。比较同一个父节点下的孩子时，公共分母不影响排序，等价比较 <span class="math-inline">$p_v/q_v$</span>。跨父节点合并 beam 时，父节点的质量和 <span class="math-inline">$Z$</span> 各不相同，直接用比值或再把孩子分数归一都会改写不同父节点的相对量级。原文式（9）保留父状态导致孩子质量之和一般小于一，这个细节影响复现。显式反复独立试样直到第一次被接受时，其候选接受分布可由几何级数推得，与 <span class="math-inline">$p_v(1-q_v)$</span> 成比例。这里的 <span class="math-inline">$\pi_v$</span> 来自含自循环的链的长期占用，论文把它当作显式模拟的替代评分，推导的是不同统计量。两者也都不提供检索正确性的数学保证。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 数据范围、拆分与指标</h3>
+<figure><img alt="Table 1：公开数据与工业数据规模" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/4.jpg"/></figure>
+<p>Table 1 把数据集排在行上，随后列出用户数、物品数、交互数和密度。MovieLens-1M 的 6,040 个用户产生约一百万次交互，3,416 个物品，表列密度 4.84%。Amazon-Food 有 14,631 个用户、8,686 个物品、150,809 次交互，Toys 和 Beauty 的列示密度同为 0.07%。工业样本有约 306 万用户、779 万物品、2,995 万次交互，密度列写的是 <span class="math-inline">$1.26\times10^{-6}$</span>，值与以用户数乘物品数为分母的比例相符。公开行带百分号，直接把工业行的指数文字当百分数会多缩小一百倍。每个用户看到的物品数、一个前缀有几个合法孩子、不同树深的覆盖范围，都可能同时受物品粒度与交互密度影响。表能让读者建立稀疏度和目录规模的数量级预期，缺少按深度划分的分支计数，因此无法根据这四列计算纯粹由按概率加权带来的负例效率。工业行也只是离线样本的覆盖范围，不能用这条用户数去解释线上分流的试验样本量，后者原文只给了比例。例如历史只保留近二十次行为，样本的全局密度高也不能直接当成每次前缀选择的信息充分程度。</p>
+<p>公开协议是 5-core 过滤，保留每位用户最新 20 次交互，最后一次测试，倒数第二次验证，剩余作训练。物品文本用 Sentence-T5-base 压成 768 维向量，量化为四个 token。生成腿使用四层 T5；骨干批大小 1024，回溯头为 512。论文列出骨干与头的 AdamW 参数搜索范围，<span class="math-inline">$\beta$</span> 和 <span class="math-inline">$\lambda$</span> 以验证性能调优。公开供比较的传统骨干有 SASRec、Bert4Rec 和 HSTU，生成骨干有 TIGER、LETTER、CRAB，每个生成骨干各与 D3、D2LR、IGD、PROMISE、BEAR、APAO 对照。各骨干的 SID 输入有不同构造动机，跨组横比还包含这部分变化。系统用前缀树限制合法继续方式，公开 beam 宽度 10，工业 200。公开报告 Hit@5/10 与 NDCG@5/10，工业报告 Recall@100/200。单正例评估时，Hit 记录有无目标，NDCG 还区分目标进列表后的位次。文中实验设备标为八张 RTX 4090，线上实验基础设施与这一离线机器口径分开。</p>
+<h3 id="section-11">3.2 主结果与早期错误</h3>
+<figure><img alt="Table 2：四数据集、三种主干的公开结果" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/5.jpg"/></figure>
+<p>Table 2 按四个数据集分列，每组依次是 H@5、H@10、N@5、N@10，行先列独立序列推荐对照，再按三种生成骨干分组。阅读红色 Imp% 要固定在一个骨干一个指标内，它的分母是该组已有增强的次佳相应指标。以 TIGER 的 MovieLens-1M 为例，裸骨干 H@10 是 .1584，BAD 是 .1722，绝对提升 1.38 个百分点。已有增强的次佳行是 D3 的 .1617，BAD 对这个分母的相对提升约为 6.49%。该组 N@10 从裸骨干 .0837 到 .0905，次佳已有增强则为 BEAR 的 .0853。LETTER 的 MovieLens-1M H@10 已有 PROMISE .1831，BAD 为 .1858，相对空间只有 1.47%，但该骨干在 Beauty 的 N@10 由最强已有增强 .0412 到 BAD .0442。CRAB 在 Toys 上 N@10 从自身 .0402 到 .0419，对应次佳 .0402 的相对 4.23%。作者的 4.44% 汇总是对这些最强基线对比的平均，不能直接拿去预估换一条线上流量链路的收益。分组看能确认相同评分思想在不同训练及编码骨干上可用，同时观察其提升随数据和现有增强成熟度改变。结果表标星对应论文注明的显著性门槛，但表中没有逐项置信区间。对复现来说，保留原模型 checkpoint、相同 SID 和相同候选宽度更有价值，再分析是否为纠正了同一个反例子集。三组骨干使用共同的评估骨架，不过它们的初始命中各异，不同增强相对次佳的比例会体现分母变化。以 Beauty 的 H@10 为例，TIGER 在 .0674 起步，加 BAD 达 .0712，LETTER 则从 .0744 达到 .0791。若只比较绝对结果，容易把原骨干差异记在额外头上。另一方面，高 Hit 的配置并不一定在每一组都显示同样幅度的 NDCG 增益，前者不考虑目标的先后次序，后者折扣靠后的命中。现有公开结果也没有将召回改善拆到共同候选的重排和补回新候选；这两种机制即便在最终表里给出同样的指标差，接入更多召回源后会产生不同业务增量。</p>
+<figure><img alt="Table 3：前两个生成 token 匹配真实 SID 的比例" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/6.jpg"/></figure>
+<p>Table 3 一列一个数据集，行是 TIGER、TIGER 加 BAD 与相对变化。MovieLens-1M 的前两 token 命中从 16.44% 到 18.06%，绝对 +1.62 个百分点；Food 从 11.24% 到 11.80%，Toys 从 11.18% 到 11.75%，Beauty 从 9.54% 到 10.00%。较低的绝对命中意味着还存在大量前缀没有匹配目标，方法提高的是正确开头在这个口径中的出现率。作者把这一表用作早期错误减少的直接证据。表的统计是前两个生成 token 对真值逐位匹配；没有给出每一级的真实前缀在整个 beam 中的留存率，也没有逐请求对照同一个样本由错变对的原因。将 Figure 1 首 token 错误叙述与这一表的两级匹配混用，会把不同层级的事件当成同一个比例。要测某个部署的因果链，建议固定同批用户与目标物品，分别记录第一步根节点、第二步目标父节点、最终叶子的 rank 和生存率。这样既能检查回溯分数是否找回了被高分错误挤走的目标，也能发现早期分数改善但随后丢在同簇内部的请求。这解释了为何在同一配置上同时报告前缀留存和叶子命中，比单看中间指标更能定位收入链路。</p>
+<h3 id="section-12">3.3 与已有训练目标叠加</h3>
+<figure><img alt="Table 4：与 BEAR、APAO 联合后的独立对照" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/7.jpg"/></figure>
+<p>Table 4 固定 TIGER，按四个数据集分块，块内分别比较 BEAR、BEAR 加 BAD，再比较 APAO、APAO 加 BAD。末两列是 H@10 与 N@10，粗体标的是加入 BAD 的行。Food 的 BEAR H@10 .0858 至 .0902、N@10 .0455 至 .0484，APAO 为 .0858 至 .0884 与 .0464 至 .0470。同一数据集里先用事先训练过的前向增强，回溯头仍可能获得额外收益。相比之下，MovieLens-1M 的 BEAR 加 BAD H@10 是 .1710、APAO 加 BAD 是 .1637，二者均低于 Table 2 裸 TIGER 加 BAD 的 .1722。叠加试验证明可和这两项训练法合用，最优配方随数据、基线及指标变化。BEAR 和 APAO 改写了训练后模型的前向分布，也是新头的输入。头在目标模型上重新拟合，通过固定模型对应的高分负例校准；把一组头参数直接挪到另一种训练配方上的效果没有被该表验证。迁移到不同版本时，两个主要检查项是原分数的负例排名是否变化，以及新排序是否在重要请求分层里仍优于两种单独改法。离线试验最好有三臂，训练增强、单独回溯和叠加，以便界定叠加的边际回报。在 Amazon-Toys 里，BEAR 的 H@10 增量很小，N@10 仍从 .0387 到 .0400，显示应单独观察命中叶子的位次变化。</p>
+<h3 id="section-13">3.4 学习目标、负例权重与结构容量</h3>
+<figure><img alt="Table 5：启发式拒绝、均匀负权和联合训练" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/10.jpg"/></figure>
+<p>Table 5 仍使用四种公开数据和同一 TIGER 骨干。第一行是裸骨干，中间分别将学习出的拒绝换成 <span class="math-inline">$q=1-p$</span>、拿掉按前向概率加权、从头联合训练前向与回溯，下方为完整 BAD。MovieLens-1M H@10 是 .1584、.1596、.1651、.1561 和 .1722；在 Amazon-Food，H@10 从 .0839 用启发式后降为 .0821，从头联合更低至 .0765，完整方法达 .0871。启发式在同父节点把候选变成 <span class="math-inline">$p/(1-p)$</span>，它对 <span class="math-inline">$p$</span> 严格单调，只会维持局部排序并放大高分差距，解释了其无法有针对性地纠正同父节点的高分错例。均匀版在多个任务强于原基线，说明另外训练语言状态到拒绝信号的映射已经有价值，完整加权还继续改进。联合训练作为另一种从头初始化流程，在训练初期的 <span class="math-inline">$p$</span> 同时决定判别难度和权重，作者解释信号会变动，但该消融没有控制训练顺序、冻结时机和样本权重三者各自的影响。验证相同主干上的训练原因时，可以再比较先按旧头权重训练一阶段、再小范围解冻的反事实设置。在 Beauty 上，均匀负权版本从 .0368 提到 .0371，完整版本为 .0391，方向与 MovieLens 相同，但绝对量级变化。再看 Toy 和 Food，联合训练比原主干落后较大，说明哪怕两种头共享输入，新增损失也会占用或扰动已经有效的表征。同时，退回原骨干分数只是一种价廉基线，比较它与学习回溯时应另看跨父节点的差别：用 <span class="math-inline">$p/(1-p)$</span> 后每个父节点的分母不同，虽然同父排序保持，仍可能改变不同父分支汇合时的选择。表中的轻微正负变化和这一性质相容，尚不足以归因每一个数据集的差异。</p>
+<figure><img alt="Figure 5：负例集中程度与混合系数" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/9.jpg"/></figure>
+<p>Figure 5 两列分别是 MovieLens-1M 和 Amazon-Beauty，上排橙线改变 <span class="math-inline">$\beta$</span>，下排蓝线改变 <span class="math-inline">$\lambda$</span>。纵轴均为 NDCG@10，各列取值范围不同，虚线为 TIGER，星号为每个面板的最高点。MovieLens 上排在 <span class="math-inline">$\beta$</span> 约 1.0 处较高，Beauty 在约 1.5 处较高，两列下排最高点都落在图示 .85 附近。高集中度能强化少数确实会被 beam 选错的负例，但过高会削弱对中等前向概率的兄弟的学习。均匀混合系数对应给剩余负例留出的最低训练信号；若过于靠向冻结前向分数，用户兴趣变化或模型校准偏差容易被继承。分图显示两组控制是分别改变后展示的，不相当于二维超参网格的联合结论。图中两份数据只说明展示区间内的敏感度，新的目录深度、相邻 token 相似度和高分错例数量会改变可行区域。工程对照应固定验证窗口和物品编码版本，用未被调参触及的测试回放检验最高点，另保存拒绝分数随前向分位分布的变化。这样可看出参数提高的是普遍判别力，还是少量热门分支的顺序。</p>
+<figure><img alt="Figure 6：回溯头层数与 NDCG" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/12.jpg"/></figure>
+<p>Figure 6 来自附录，横轴为回溯头层数一至四，纵轴仍是 TIGER 上的 NDCG@10，两子图对应 MovieLens-1M 和 Amazon-Beauty，灰色虚线是没有额外头的同一骨干。左侧由一层升到两层时明显改善，继续叠层只小幅上升；右侧同样从一到二提升较大，深到四层时比三层略降。作者将两层用作默认折中。原来的线性一层直接把冻结的表示投影到词表，额外非线性层使对高置信度错例的拒绝边界更可表达。图并未测每种深度的在线成本，因而无法从它读出二、三、四层的端到端 Pareto 前沿。对自己的硬件，输出词表宽、每步 beam 宽的规模以及头的矩阵是否与语言头并行，可能比隐藏层深度更直接地改变延迟。新增头只接受一个前缀的冻结表示，也有能力边界。纵轴上出现的饱和现象支持在这两个数据集上先沿用两层测试，但没有识别是训练量、表示信息还是正负例构造限制了更复杂的头。若目录或词表横向扩大，可优先比较头输出投影与候选支持集合大小，而非仅加深隐藏层。</p>
+<h3 id="section-14">3.5 显式模拟、训练成本与推理时间</h3>
+<figure><img alt="Figure 3：显式回退与解析打分的推理时间" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/3.jpg"/></figure>
+<p>Figure 3 横轴是论文推理计时的秒数，纵向两组是 MovieLens-1M 与 Amazon-Beauty。蓝色是 TIGER，橙色是显式回退，红色是解析的 BAD。MovieLens 两组对照约为 4.0、48.3、4.8 秒，Beauty 为 13.6、141.7、16.2 秒。显式回退相对原骨干约 12.1 倍与 10.4 倍，解析法相对骨干的开销按图之整数与一位小数为约 20.0% 与 19.1%。因此节省的对象主要是显式版本反复试样的额外耗时，新增头相对已有前向基线仍有可见开销。图例把两种回退语义分别列在同任务，可用于决定是否为了纠错保留固定宽度的并行解码。需要在工业 beam 宽度、并发和持有候选结构的实际开销下重新计时，图横轴没有给出逐请求 P95/P99，纵向也没有工业流量分层。若要分析新增成本落在哪里，应同时量化回溯头、合法 mask、计算 <span class="math-inline">$Z$</span>、候选打包与 GPU 同步。这样即使端到端增加，也能辨明属于矩阵运算、数据传输还是候选整理。如果把红条当绝对节省量，Beauty 的解析法相对显式约少 125.5 秒，相对现有方法则多 2.6 秒，表示两个不同的部署决策。</p>
+<figure><img alt="Figure 4：生成骨干上不同增强的训练与推理成本" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/8.jpg"/></figure>
+<p>Figure 4 固定 MovieLens-1M 和 TIGER，把每个增强方案画成同色散点，两个面板的纵轴都是 NDCG@10，横轴分别是训练秒数与推理秒数，红星为 BAD。左图红星位于约七百多秒的量级，NDCG 约 .0905，右图约 4.8 秒，横向位置和轻量基线接近。PROMISE 点在两张图上都更靠右，NDCG 也低于红星。其推理阶段需要为候选序列打过程奖励，和只更改局部 token 打分的计算方式有差别。作者报告，冻结主干使 BAD 只额外训练轻量头。图中的训练点是这一实验计时的比较，跑前必须统一是否已经持有训练好的骨干以及是否将预训练计时计入。图只覆盖一个数据集与一个骨干，没有在另两种骨干或工业目录上展示同样的前沿。在线系统如果由搜索、过滤与回表共同占时，也不能只看 4 秒与 4.8 秒推导完整服务的百分比。可检测同等召回目标下通过缩减 beam 是否能抵销新头开销，论文未做该计算预算匹配对照。服务计量可补上每轮扩展候选数和缓存命中率，避免把输入难度变化当作算子增开销。</p>
+<h3 id="section-15">3.6 工业离线与线上分流</h3>
+<figure><img alt="Table 6：工业离线任务的高宽度召回" loading="lazy" src="../assets/images/bad-backtracking-generative-recommendation/11.jpg"/></figure>
+<p>Table 6 是工业数据的独立离线结果，两行只有 TIGER 与 TIGER 加 BAD，列分别是 Recall@100 和 Recall@200。R@100 由 41.32% 增至 41.88%，绝对 +0.56 个百分点、相对约 +1.36%；R@200 由 44.76% 增至 45.29%，绝对 +0.53 个百分点、相对约 +1.18%。在更宽的截断处，增量略小且仍可见，表明收益不只存在于公开宽度十的设置。离线表没有列出实验置信区间、按人群分层或与其他解码增强的工业对比，因此不能从 .56 与 .53 的差别判断改进集中在前百名还是由哪些用户贡献。候选去重、同时加入其他召回渠道、后续粗排精排，以及广告预算和素材过滤都会影响最终曝光。要把召回改进映射到生产，可以先看目标候选的实际入池、进入后续筛选与赢得曝光的漏斗。原文线上三项终点给出总体效果，但这张离线表本身不能用来分解每级链路的贡献，也不能说明工业目录上的缓存与 GPU 利用率变化。应用方还应保存覆盖日志及线上分流的候选口径，确认新增命中落在有实际曝光机会的商品或广告上。</p>
+<p>原文另报告在生产广告推荐平台 2026 年 9 月 16 日至 20 日做五天测试，既有系统为对照，接入 BAD 的系统为处理，随机从符合条件的用户中各取 10%。作者报告广告收入 REV +1.26%、CTR +1.03%、GMV +0.42%，双侧检验均 <span class="math-inline">$p&lt;0.05$</span>。公开论文未列每项绝对基数、置信区间、样本数、分流稳定性、服务延迟或分日走势。可据此承认在该系统和试验窗口存在业务正向证据，保持对照整体和候选模块新增之间的归因尺度。工业离线的单一骨干 Recall 数值与线上生产基线结果不应互换，也没有作者实验复跑可供独立检验。</p>
+<h2 id="section-16">4. 总结</h2>
+<h3 id="section-17">4.1 证据与适用条件</h3>
+<p>BAD 保留了 SID 词表、前缀树和束搜索的接口。在正确前缀下学习单独的拒绝概率，集中训练原模型可能选中的合法错例，并用含父状态的星形链闭式解校准扩展分数。相对于重做量化或主模型训练，这把可试验的改动缩小到同一输入状态上的额外分类头和一个解码分数。在同一个离线快照中，最容易核验的问题是目标曾经在哪一层被剪掉、训练出的回溯概率在高分错例中能否识别真正的困难对子、以及加入头后新保留的目标能否最终进入候选。Table 2、Table 3 与工业线上结果分别给出了最终公开任务指标、前缀代理指标和生产业务结果。三者的用户、目标、分流与搜索宽度口径不同，构成互为补充的证据。</p>
+<p>从大模型角度看，BAD 对受限生成更容易迁移。例如生成商品目录的结构化编码、对固定标签树做分类、生成只能沿语法规则扩展的标识，可识别一组真实合法的兄弟，单独训练纠偏头，并维持已有同步候选展开。用到自由文本时须重新定义“错误兄弟”。在可有多种正确表述的任务上，把所有非标注 token 都当负例会产生大量误惩罚，训练权重还会集中到模型认为合理的候选。开放文本如有多个可接受路径，优先需要多正例或后续可达性的监督口径，并验证评分归一是否引入跨前缀偏置。</p>
+<h3 id="section-18">4.2 局限与优先验证</h3>
+<ul>
+<li>存在观测正例偏差。单次互动不等于用户的可接受集合，按单路径造负例可能压低其他同样合理的热门及新商品。公开报告没有曝光后反事实和目录长尾的分层收益。</li>
+<li>正确前缀训练不能自动覆盖预测前缀的分布。被剪掉的父分支无法在后继解码修复，唯一合法孩子的训练边界和接近零的拒绝率应由实现显式处理。</li>
+<li>平稳分数是代理。它给长期占用较高的合法孩子高分，跨 beam 的分母随每个父节点变化，实际效果依赖分数尺度和比较顺序。没有固定搜索预算下的完整排序风险证明。</li>
+<li>时间与统计披露有限。公开秒数无法给出端到端工业 P99，线上实验窗口较短，业务三项的区间、分母与分层未公开。独立代码未核验，复现还需要自己确定算子顺序、候选掩码与空负例策略。</li>
+<li>第一组复现实验可固定 SID、骨干和目录，用相同宽度比较原分、学习拒绝、均匀负权与手工拒绝。记录前两级的真前缀候选排名、错误退出位置和末级命中，另外检查中等置信度负例。</li>
+<li>第二组可做固定延迟与固定宽度两条预算曲线，单列回溯头及合法归一的 GPU 开销。工业相关性先通过召回到曝光逐级漏斗核对，再在相同用户实验窗口测收益和系统尾延迟。</li>
+<li>第三组可按目录长尾、新物品、已见与未见意图划分，比较替换一期骨干参数后旧头是否退化，验证原有骨干冻结训练与重新训练头各自的能力边界。</li>
+</ul></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>PACE: Predicting Action-Critical Evidence for KV Cache Compression in GUI Agents | liuzhao09</title>
+<meta content="面向动作关键证据的 GUI KV 缓存压缩" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / pace-action-critical-gui-kv</p><h1 class="paper-title">PACE: Predicting Action-Critical Evidence for KV Cache Compression in GUI Agents</h1><p class="paper-dek">面向动作关键证据的 GUI KV 缓存压缩</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">视觉 Agent</span><span class="tag">KV 缓存</span><span class="tag">动作监督</span><span class="tag">2026-12-08</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>电子科技大学；南洋理工大学</dd></div><div><dt>记录日期</dt><dd>2026-12-08</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 操作界面需要保留什么</a>
+<a class="toc-l2" href="#section-3">1.2 预填充证据与坐标证据</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 全缓存监督与预填充预测器</a>
+<a class="toc-l2" href="#section-6">2.2 联合敏感度与定位优先监督</a>
+<a class="toc-l2" href="#section-7">2.3 快照历史的时间重排和预算</a>
+<a class="toc-l1" href="#section-8">3. 实验结果</a>
+<a class="toc-l2" href="#section-9">3.1 单屏和截图历史的主结果</a>
+<a class="toc-l2" href="#section-10">3.2 教师信号与历史先验消融</a>
+<a class="toc-l2" href="#section-11">3.3 跨数据集迁移</a>
+<a class="toc-l2" href="#section-12">3.4 匹配原生 KV 头后的准确率和效率</a>
+<a class="toc-l2" href="#section-13">3.5 截图历史案例与低预算失效</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 我的判断</a>
+<a class="toc-l2" href="#section-16">4.2 局限与后续跟进</a></nav><article class="article markdown-body"><h1>PACE: Predicting Action-Critical Evidence for KV Cache Compression in GUI Agents</h1>
+<p>PACE 研究视觉语言模型在预测下一步 GUI 动作时，怎样为屏幕截图和文字历史选择 KV 缓存。第一作者 Haoxiang Lei 来自电子科技大学，论文由电子科技大学与南洋理工大学合作完成。预印本于北京时间 2026 年 12 月 4 日提交，列入 12 月 7 日美东公告；本次核对了原始论文及附录，本轮未核验到独立的 PACE 代码或项目入口。<a href="https://arxiv.org/abs/2612.07418">arXiv:2612.07418</a></p>
+<p><strong style="color:#c2410c">高分辨率截图与长交互历史加重 GUI 智能体的 KV 缓存和解码负担。预填充期的注意力和表示可能无法反映动作生成真正需要的定位证据，而把所有响应查询的注意力平均又容易稀释坐标查询的定位信号。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 操作界面需要保留什么</h3>
+<p>GUI 智能体读用户指令、当前屏幕与有限的过去截图，然后以语言模型的形式生成动作类别及参数。例如用户要选一个已经打开的编辑器功能，执行的是定位后的点击；用户要求把文字填入某个字段，动作参数同时包括目标位置和输入内容。视觉编码器把截图变成视觉 token，模型再把这些位置和文本指令、以往动作放进一条多模态提示。一次看五张截图时，提示里可能有好几个相似的工具栏、按钮和菜单。对于界面尚未改变的子任务，某些早期截图能解释当前步骤的上文；对于已经返回主页再进入其他功能的任务，旧页面按钮仍留在视觉序列，却可能成为动作生成的错误候选。按位置压缩缓存直接影响模型从哪张图读取什么证据。</p>
+<p>预填充计算会访问因果可见的多模态提示，生成时再将每个新 token 的查询拿去访问历史键值。本文保留全提示预填充，然后每层每个 KV 头只为后续生成保留预算内的提示位置；已生成 token 的缓存持续加入。这样可降低长历史在解码中的读写和注意力开销，也给 batch 内多个会话腾出显存。预算针对每个物理 KV 头的提示位置，模型参数、视觉编码器、生成出的 token 和全提示预填充依然产生开销。对 GQA 模型而言，查询头数和实际保存的 KV 头数也不是一个量。若压缩基线为每个查询头单存一份 KV，相同名义保留率对应的实际缓存字节就不同，端到端性能需要带上这个实现条件。</p>
+<p>视觉定位精度也有不同粒度。判断下一步应该点击播放按钮，需要先识别用户意图，分辨页面中一组表示播放的图标，再生成满足模型输出协议的正确坐标。能帮助理解页面布局的区域，可能在预填充末尾得到大量注意力，却不一定承载最终坐标的局部细节。反过来，小图标占的图块很少，给整体描述的注意力不高，仍可能直接决定点击是否落在正确的操作区域。注意力按查询归一化，还会受一整屏有多少背景区域干扰。把大量低成本但模糊的相似视觉区域放进候选，与保留一个稀有、高辨识度的边缘或文字图片区块，是两种不同决策。</p>
+<p>已有路线常按最后几个预填充查询的注意力压缩，或者加入空间显著性、时间冗余、注意力表示的稳定性。它们可以在动作出现前工作，便于直接接入已有模型。若去用实际生成响应的查询判断缓存重要性，训练时有信息优势，生产中却会产生时序依赖：需要完整缓存先运行一次才能知道该删什么，或者得把每步压缩推迟到部分回答生成之后。PACE 把这一判断变成监督学习：使用完整提示和完整缓存的冻结教师生成动作和推理，再让仅可看当前 prefill 状态的小预测器拟合用解码上下文得到的排序。离线教师输出也会有误，所以训练得到的是在该教师轨迹下可用的证据顺序，准确率还受底座动作能力约束。</p>
+<h3 id="section-3">1.2 预填充证据与坐标证据</h3>
+<figure><img alt="Figure 1 预填充与动作查询的证据偏移" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/1.jpg"/></figure>
+<p>Figure 1 左侧同一手机页面画出两组热图，青框圈出播放按钮。预填充热区散落在标题、推荐内容与其他区域，生成与播放相关的动作时，青框附近明显聚焦。右上横轴是要保留的提示位置比例，纵轴是用预填充和生成查询分别排序后，两套 Top-K 位置的重合率。论文对三个评测集重放完整缓存的生成响应，把两组所选位置的交集除以各自保留数，固定的保护窗口不参与比较。在百分之五预算下，三套基准选出的候选中约有百分之三十一到四十不同。这个比例描述排序结果的变化，不能直接等同于丢失的正确点击次数。右下按连续解码层的四组索引画目标富集倍数，即目标区域所获视觉注意力份额除以它占的面积份额。坐标查询在十五至二十一层明显强于把所有响应查询一起平均的曲线，因此研究选择对坐标单独加权。图的数值使用有有效区域框、实际产生坐标的 AndroidControl 样本，额外排除了面积异常大的目标，比较剩余二百零八例。其作用是确定适合用作教师信号的观察位置，完整试验仍需验证缓存替换后的实际行为。</p>
+<p>再细看诊断样本的含义。对于一条响应，预测当前位置 token 的其实是它前面一个查询位置，响应首 token 对应最后一个预填充查询。若按文本 token 自身的索引对齐，坐标标签会错位；若只取成功响应，观察到的偏移可能又受到任务难度与教师质量筛选。论文重放可完整生成的响应且不筛正确性，汇总注意力轨迹是在给定模型和评测协议下有代表性的动机证据。目标框特别大的样本对富集度有结构性影响，即使模型均匀访问像素也能分得很多总注意力，因此还要用目标面积做归一化。用于训练的排序信号则不需要把人工标注的目标框做成线上输入。训练从教师生成的坐标 span 识别查询组，为动作相关的状态提供代理标签。</p>
+<p>这一结构与服务中的摘要、历史检索和长序列推荐有关，但可迁移的是训练信息与服务信息的划分方式。对于一个候选商品，长历史里少数互动可能决定交叉注意力，时间近也可能只是统计先验。可以用访问完整历史的教师评估历史项对预测的影响，再教只看可得请求条件的选择器。需分别记录压缩前看到的内容、压缩后还能访问的索引和保留集合的版本，防止把未来动作或者标签带入选择阶段。界面截图是更具体的压力测试，同样的文字指令在不同帧需要不同证据，丢掉位置还会改变后续页面轨迹。当前截图对即时操作通常更有用，但前一页已经记录的名称、选择和结果在跨页任务中仍可能必不可少。全局固定的“近期优先”只是预算内的分配偏好，需要与强旧证据的保留能力一起评估。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 全缓存监督与预填充预测器</h3>
+<figure><img alt="Figure 2 教师联合敏感度到缓存筛选的数据流" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/2.jpg"/></figure>
+<p>Figure 2 上排先让冻结 VLM 编码指令与截图，并在完整缓存上生成回复。用于计算敏感度的对象是提示中可排名的键值条目，条件则是生成响应的查询，注意力输出本身依然在全可见上下文计算。右上按推理、其他动作与坐标区分查询组，生成对应位置的教师重要性排序。紫线把这个排序通过位置对损失传给下排的小预测器，服务时没有生成未来动作来反向给自己打分。下排左侧为全量预填充，小预测器只读当前位置的键、值与近期预填充注意特征。图中颜色表明主干冻结、仅训练预测器；下排右侧用视觉预算重排分数后再取 Top-K。这里“固定视觉配额”是先和文本共享总额竞争得到的本次视觉数目，接着重新决定各截图各占多少，并没有预先规定当前截图必须存下多少。三张历史帧在图示中年龄各异，旧帧仍可凭更高基础分保留。最终保留条目仍按原顺序排列，位置索引没有因裁剪重新编号。对只有当前帧的任务，视觉年龄为零，可以直接使用初选结果。整条链路的可部署性来自上下两排之间传递训练参数，不传递当前请求尚未出现的响应 token。</p>
+<div class="math-display">$$
+z^{(g)}_{ti}=\frac{(q_t^{(g)})^\top k_i}{\sqrt{d_k}},\qquad
+\alpha^{(g)}_{ti}=\frac{\exp(z^{(g)}_{ti})}{\sum_{j=1}^{t}\exp(z^{(g)}_{tj})},\qquad
+o_t^{(g)}=\sum_{j=1}^{t}\alpha^{(g)}_{tj}v_j .
+$$
+</div>
+<p>符号解释：原式（1）至（3）的 <span class="math-inline">$g$</span> 表示同一 KV 头对应的查询头，<span class="math-inline">$q_t^{(g)}$</span> 为位置 <span class="math-inline">$t$</span> 的查询，<span class="math-inline">$k_i,v_i$</span> 是位置 <span class="math-inline">$i$</span> 的共享键和值，<span class="math-inline">$d_k$</span> 为头维度。<span class="math-inline">$z$</span>、<span class="math-inline">$\alpha$</span>、<span class="math-inline">$o$</span> 分别是点积分数、因果可见位置归一化的注意力权重及加权输出。区分三者很重要，因为直接删一项会通过分母改变其他条目的相对影响，候选的值向量也参与输出来定义它的边际作用。</p>
+<div class="math-display">$$
+B=\lfloor\rho N\rfloor .
+$$
+</div>
+<p>符号解释：式（4）中的 <span class="math-inline">$N$</span> 为提示的文本加视觉 token 数，<span class="math-inline">$\rho$</span> 为保留率，<span class="math-inline">$B$</span> 为每个层与 KV 头各自的提示缓存条目数。新生成条目仍随解码增长。用总显存测算时还要乘 KV 头数、键值宽度、精度、层数和实际 batch，并纳入权重及临时张量。其他实现的逐层分配也能使实现比率与名义比率有差异。</p>
+<div class="math-display">$$
+x_i=[k_i;v_i;\phi_i],\qquad
+s_i=W_2\operatorname{GELU}(W_1x_i+b_1)+b_2 .
+$$
+</div>
+<p>符号解释：式（5）与（6）中 <span class="math-inline">$\phi_i$</span> 从最后一、四、八个预填充查询构造，将同一 KV 组的查询头权重先平均，设下限再取对数缩放，三个窗口拼成十三维。与两个一百二十八维的键值连接后得到二百六十九维输入。<span class="math-inline">$W_1,W_2,b_1,b_2$</span> 是某层某头独有的 MLP 参数，中间维十六，输出 <span class="math-inline">$s_i$</span> 是排名分值。窗口在特征中允许重叠，保留窗口的大小则随预算缩短；这两个窗口在附录中是分开定义的。给每层每头建小头使模型能利用各自的键值尺度和注意模式，同时增加随模型深度与头数增长的小预测器数量。</p>
+<div class="math-display">$$
+I=\{1,\ldots,N\}\setminus R,\qquad
+S_0=\operatorname{TopK}_{B-|R|}(s,I)\cup R .
+$$
+</div>
+<p>符号解释：式（7）中的 <span class="math-inline">$R$</span> 为受保护的末尾提示位置，<span class="math-inline">$I$</span> 为其余位置，<span class="math-inline">$|R|$</span> 占预算，<span class="math-inline">$s$</span> 是供初选的分数向量。对于论文明确给出的 <span class="math-inline">$B\geq2$</span> 场景，受保护窗口采用 <span class="math-inline">$\max(1,\min(8,B-2))$</span>。选中集合 <span class="math-inline">$S_0$</span> 中的项目仍使用原始位置编码。完整预填充 logits 产生首个应答 token，随后才用压缩缓存生成余下内容。有效的预算主要在已处理提示的解码读取路径上节省资源。</p>
+<h3 id="section-6">2.2 联合敏感度与定位优先监督</h3>
+<div class="math-display">$$
+r^{(g)}_{ti}
+=\left.\frac{\partial o_t^{(g)}}{\partial\epsilon}\right|_{\epsilon=0}
+=\alpha^{(g)}_{ti}\left[v_i+z^{(g)}_{ti}(v_i-o_t^{(g)})\right],
+\qquad
+\delta_{ti}=\frac{1}{G}\sum_{g=1}^{G}\lVert r^{(g)}_{ti}\rVert_2^2 .
+$$
+</div>
+<p>符号解释：式（8）与（9）让单个候选的 <span class="math-inline">$k_i,v_i$</span> 共同乘 <span class="math-inline">$1+\epsilon$</span>，固定查询和其他缓存条目。<span class="math-inline">$r$</span> 是原点上的<strong>局部导数</strong>，其中 <span class="math-inline">$\alpha v_i$</span> 为 value 幅度本身变化，<span class="math-inline">$\alpha z(v_i-o)$</span> 为 key 导致重新归一化后“将输出移向当前值”的变化。<span class="math-inline">$G$</span> 是一个 KV 头共享的查询头数，<span class="math-inline">$\delta$</span> 对各头的平方幅度平均，描述此响应查询对候选的局部依赖大小。即便注意力权重小，只要值与输出的差异及其方向足够强，敏感度也能有较高相对排名。附录 E 将式（17）与（18）化为单头，设目标与背景是共享成分加上方向相反的独特向量，用目标少、背景多的设定展示敏感度与注意力排序可能翻转，并在给定线性读出和边际条件下保住正确坐标偏好。这是对一种情况的解析示例；实际删掉许多条目时的联合影响还取决于其相关性及后续模型层。</p>
+<div class="math-display">$$
+s_i^{\star,\mathrm{act}}
+=\lambda\,\bar\delta_i(Q_{\mathrm{coord}})
+ +(1-\lambda)\,\bar\delta_i(Q_{\mathrm{other}}),\qquad
+s_i^\star=\eta s_i^{\star,\mathrm{act}}
+ +(1-\eta)\,\bar\delta_i(Q_{\mathrm{reason}}).
+$$
+</div>
+<p>符号解释：式（10）与（11）中的三个 <span class="math-inline">$Q$</span> 是预测坐标、其他动作文本和推理文字的查询集合，<span class="math-inline">$\bar\delta_i$</span> 是组内对位置 <span class="math-inline">$i$</span> 的敏感度均值。<span class="math-inline">$\lambda$</span> 默认为零点九，<span class="math-inline">$\eta$</span> 默认为零点七五；后一项在有推理查询时才混合。依据教师动作里实际出现的坐标数字 span 将前一查询分到坐标组，推理均匀采样至最多三十二个查询。组内平均让长理由或数字被切成多个 token 时不会仅凭长度占更多总权重；若有一类动作查询为空，就平均现有动作查询。无法解析动作时平均可用响应查询。这些分支影响少见动作的监督完整性，尤其在界面输出格式变化时值得核对。</p>
+<div class="math-display">$$
+y_{ij}=\operatorname{sign}(s_i^\star-s_j^\star),\qquad
+L_{\ell,h}=\frac{1}{|P|}\sum_{(i,j)\in P}
+\log\left(1+\exp[-y_{ij}(s_i-s_j)]\right).
+$$
+</div>
+<p>符号解释：式（12）与（13）将教师的相对顺序 <span class="math-inline">$y_{ij}$</span> 作为<strong>相对排名标签</strong>，<span class="math-inline">$P$</span> 是同一层 <span class="math-inline">$\ell$</span>、同一 KV 头 <span class="math-inline">$h$</span> 中抽取的位置对。学生的两分差若方向与老师一致，损失降低；损失按所有有效层头组合等权计算。样本对一半从可排名提示位置均匀取，另一半跨教师排序的抽样保留阈值，剔除教师分近似相同的对。这个抽样加强了边界项的学习，因为删掉的通常是恰好落在保留线上的条目。论文在冻结两个骨干后为单屏和截图历史分开训练，同一预测头复用于该输入类型的各预算。预测器用 AdamW 训练一轮，在主干生成轨迹上提取标签。由于优化目标是名次，即使源分值的幅度随层变化，在同头比较时仍可用；跨头分数没有被直接当成同量纲概率。</p>
+<h3 id="section-7">2.3 快照历史的时间重排和预算</h3>
+<div class="math-display">$$
+B_V=|S_0\cap V|,\qquad
+\widetilde{s}_i=s_i+\sigma\tau_i\log\gamma .
+$$
+</div>
+<p>符号解释：式（14）中的 <span class="math-inline">$V$</span> 是可排名的视觉位置集合，<span class="math-inline">$B_V$</span> 是初选得到的视觉数目。<span class="math-inline">$\tau_i$</span> 按交互步度量位置 <span class="math-inline">$i$</span> 所属截图离当前截图的年龄，当前为零。<span class="math-inline">$\gamma\in(0,1]$</span>，论文的历史场景默认零点五，越小越惩罚旧截图。<span class="math-inline">$\sigma$</span> 是当前层和 KV 头的所有排名候选得分的总体标准差，附录设下限；乘这个量使惩罚跟随各头的分数离散程度。乘 <span class="math-inline">$\log\gamma$</span> 可以将时间偏好解释为随步数递减的保留倾向，但计算仍做在预测分数域，不能把它读作每个旧图块获得固定的保留概率。</p>
+<div class="math-display">$$
+S=(S_0\cap T)\cup
+\operatorname{TopK}_{B_V}(\widetilde{s},V)\cup R,
+\qquad |S|=B .
+$$
+</div>
+<p>符号解释：式（15）的 <span class="math-inline">$T$</span> 是可排名文本位置；初选文本、末尾保护项及视觉额保持，重新在所有可排名视觉位置中按加时效惩罚的分数选够 <span class="math-inline">$B_V$</span>。这一层优化在相同总预算下改变视觉在各帧中的组合，文本和视觉的总体分配仍由初选决定。若所有截图同龄，附加量相同，不会改变视觉顺序。旧帧得分若足够高仍在保留集。多步骤部署中可把截图年龄与文本走不同支路，仍需测旧记录在语义重要性高却外观相似时，是否会被时效项推到阈值外。</p>
+<h2 id="section-8">3. 实验结果</h2>
+<h3 id="section-9">3.1 单屏和截图历史的主结果</h3>
+<p>两种主干 UI-TARS-1.5-7B 和 OpenCUA-7B 均冻结，均基于 Qwen2.5-VL；每个骨干有单屏、历史两个预测器。单屏训练材料来自 AndroidControl 训练序列、OS-Atlas 和 GroundCUA，各三千条，历史训练来自 AgentNet 与 AITW 训练切分，论文列出的源材料合计六千零三十六例。训练与评测拆开轨迹，并排除与评测有相同截图的训练样本，这能缓解复制截图，仍不能保证界面组件语义、域或应用版本全无重复。单屏的 ScreenSpot-v2、ScreenSpot-Pro 用坐标是否落在目标框，前者跨六组宏平均且后者按全样本。AndroidControl 对照五百条请求的操作类型与参数。历史设置下 AgentNetBench 用一百条记录轨迹的柔性得分，AITW 用固定随机种子抽取的一百一十四条完整轨迹的动作匹配率；两者含当前与最多四张过去截图，响应历史来源各异。均为离线轨迹下的动作任务，无真实界面因点击错而长期偏离的回放反馈。</p>
+<figure><img alt="Table 1 两类输入、两种主干和五组选择预算" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/3.jpg"/></figure>
+<p>Table 1 横向先按骨干分组，每组内排列四个压缩预算、完整缓存和平均增量，纵向前半是三个单屏数据，后半是两个历史数据。末列的增量是在四种预算分别找最佳压缩对照再与 PACE 作差并平均，分母与完整缓存对照不同。低预算时定位任务最容易区分策略。UI-TARS 的 ScreenSpot-v2 在百分之一保留时，PACE 为 61.44%，相对最好的其他压缩设置 17.40% 高 44.04 个百分点，完整缓存为 88.94%。同条件下 ScreenSpot-Pro 为 29.29%，最佳压缩为 6.77%，完整为 42.00%；预算升到百分之三，PACE 的 38.01% 已超过最强对照在百分之十的 37.19%。这说明在严格位置预算下选择质量有明显价值，也显示从极小预算回归完整缓存仍留有差距。历史任务的结果也需要按模型和任务区分。UI-TARS 下 AgentNetBench 在百分之三为 17.31%，强压缩对照只有 2.18%，全缓存 19.63%。OpenCUA 的 AITW 在百分之一则为 PACE 9.58%、VL-Cache 11.28%，因此不能把同一条曲线的相对优势推广到所有历史服务。几格中等预算的分数略高于全缓存，比如 OpenCUA 的 ScreenSpot-v2 在百分之十为 92.02% 对 91.41%，这里还需区间估计，局部得分上升不能解释为缓存更少一定更好。实际字节之外的主要差异是头数与基线预算规则，详见等头数对照。</p>
+<p>对比的六个压缩策略沿用相应公开实现设置。SnapKV 与 PyramidKV 代表从预填充注意力分配预算，VL-Cache 引入视觉语言模型适配，GUI-KV、STaR-KV、ST-Lite 使用有 GUI 结构经验的分数。按任务固定提示词、动作解析与解码条件，减少输出协议差异。某些基线按层分配或执行自己的预算规则，实际保留量可能不同于名义值。重做实验时需记录每层每头物理保留数和分配给图片的位置数，并在同一准确率阈值询问最低字节预算。否则“百分之一超过其他方法百分之三”讲的是作者设定下名单与预算的联合对照。</p>
+<h3 id="section-10">3.2 教师信号与历史先验消融</h3>
+<figure><img alt="Table 2 预填充直接敏感度、响应监督和组件对照" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/4.jpg"/></figure>
+<p>Table 2 的两组列是百分之一与百分之三保留，同组分别给 UI-TARS 的 ScreenSpot-v2 和 ScreenSpot-Pro。第一行直接按预填充查询的联合敏感度选位置，无学生预测器。以百分之一为例，它在两个集为 19.37% 和 7.21%；仅去掉定位权重但保留响应查询的联合敏感度监督，结果变成 49.73% 和 24.79%。这把“从响应学证据”对比到真实生成所需查询，但两者同时改变了直接打分和学习拟合方式，不能把数值全归当前动作查询。后续四个学习组共享架构和训练流程，可以更好地比较教师目标。把两个组件都移除仍有响应注意力作为监督，百分之一分别为 37.11% 和 18.72%。仅去 Joint-KV 时仍保留定位权重，得到 55.88% 和 25.43%；仅去 LFS 时均匀合并动作查询，得分 49.73% 和 24.79%；完整为 61.44% 和 29.29%。同骨干同样本同损失下，两项分别有贡献。百分点的边际随组和预算不同，不能把两个边际直接相加成独立贡献。到百分之三时两个消融与完整配置之间差距明显收窄，说明最小预算对重要性顺序更敏感。</p>
+<figure><img alt="Table 3 保持文本和视觉预算后的新近性对照" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/5.jpg"/></figure>
+<p>Table 3 用同一个 UI-TARS 历史预测器评估 AgentNetBench，上下行的差异是是否把图像年龄加入排序。四个预算中，完整方法分别为 7.22%、17.31%、19.13%、20.72%，不加年龄的分数为 5.50%、15.74%、14.15%、19.03%。差值最大的展示点为百分之五，从 14.15 到 19.13，上升 4.98 个百分点；关闭先验的配置在百分之五反而低于百分之三，预算增大不保证每一轨迹的输出单调。这里固定的是视觉名额和选中文本，而不是固定被选位置。两组在同一记录截图序列上维持各自模型生成的历史响应，这些文字在之后会影响预填充查询。单步来看视觉新近偏好最直接改变截图间的竞争，整条轨迹还通过历史响应记录形成间接影响。对于早期截图包含唯一计划信息、界面经历后退或横向切换的分层，过强时间惩罚可能丢掉这类证据，不能从几档汇总得分读取最合适年龄参数。</p>
+<figure><img alt="Table 6 匹配样本下针对组件增量的重采样" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/9.jpg"/></figure>
+<p>Table 6 的纵向行按两个保留比例与三类数据分组，最后两列是完整 PACE 相对指定消融的百分点差和点对点百分之九十五区间。论文对 ScreenSpot-v2 按截图分层抽样并重算宏平均，对 ScreenSpot-Pro 按样本，对 AgentNetBench 按完整轨迹抽取，从而保留同条轨迹各步的依赖。五千次配对 bootstrap 评估的是这些冻结检查点针对当前测试样本的稳健性。百分之一五个区间均高于零，ScreenSpot-v2 的 LFS 增量 11.72 点，区间 9.29 到 14.14。百分之三，ScreenSpot-v2 的 LFS 增量 1.43 点，区间负 0.10 到正 2.94，AgentNetBench 的新近性增量 1.58 点，区间负 0.62 到正 3.64；两者区间都跨零。其余三项点对点区间高于零。读表需带上预算和不确定性，不能把一个预算下的显著性外推到整个策略曲线。这些区间也不会反映底座模型和训练随机种子更换时的额外方差。</p>
+<figure><img alt="Figure 4 坐标权重与视觉新近性参数扫描" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/10.jpg"/></figure>
+<p>Figure 4 上排固定百分之一保留，横轴扫描教师训练里的坐标权重，虚线是均匀动作查询消融。空心点为扫描的其他坐标权重，实心点是默认零点九。把权重从零点九提到一，ScreenSpot-v2 从 61.44% 到 66.34%，而 ScreenSpot-Pro 从 29.29% 到 24.73%，AndroidControl 从 15.80% 到 13.40%。动作坐标不是全部监督，尤其 AndroidControl 还要生成正确动作参数，后两项提示其他查询的贡献。下排对同一历史预测器扫描推理时的惩罚因子，三个面板自左至右为百分之一、五、十；百分之五等点在零点二五的较强惩罚下比默认值高，三处验证以外仍要测。图的上下两个参数分别改训练目标和运行时，仅通过默认设置的比较不能推断二者独立。实际部署可按是否需要回溯早期历史与输出动作类型分桶，比较默认值附近的变化而非只挑最漂亮的点。</p>
+<h3 id="section-11">3.3 跨数据集迁移</h3>
+<figure><img alt="Table 4 同一预测器在桌面、网页、移动任务的迁移" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/6.jpg"/></figure>
+<p>Table 4 只用 UI-TARS 的两种已有预测器，不再用目标集训练。上两面板都是单屏预测器，OSWorld-G 有五百六十四个任务，要求正确定位或拒绝不可执行指令，Multimodal-Mind2Web 的六千三百七十个可用步还要匹配操作及参数。第三个 GUI-Odyssey 用历史预测器，随机取一百条完整测试轨迹，按六类别等权算动作匹配。百分之五时三项 PACE 为 48.23%、5.32%、19.91%；同预算最强压缩对照为 29.08%、1.99%、10.25%，全缓存在表中为 53.01%、20.77%、20.72%。OSWorld-G 的百分之五 PACE 也超过百分之十最强对照的 45.04%。网页面板却显示绝对表现仍很弱，百分之十的 8.86% 显著低于完整缓存的 20.77%，保留策略改善了压缩后的排序但没解决跨布局动作预测。三项指标的分母和聚合方式不同，不能用原始分数的大小判断哪一个更易迁移。论文这组迁移说明相同预测器在已有冻结主干上能够跨数据集复用，并未测试将某一底座训练的头权重直接接到另一底座。若替换骨干或图像 token 化方式，需要一起检查特征宽度、头数与文本位置分布。</p>
+<h3 id="section-12">3.4 匹配原生 KV 头后的准确率和效率</h3>
+<figure><img alt="Figure 3 展开缓存与四头方案的同预算准确率" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/7.jpg"/></figure>
+<p>Figure 3 横轴为百分之一到十的每头保留率，纵轴是 OpenCUA 在 ScreenSpot-v2 或 AndroidControl 的准确率，两行分别是 GUI-KV 与 ST-Lite。灰线是原方案把 GQA 缓存展开成二十八个查询头后分别选择，蓝绿线是匹配四个原生 KV 头的近似方案。一种每组选第一个 query head 的位置，一种先以 FP32 平均组内分数再选，同组共享位置结果。橙线是学习四个 KV 头选择的 PACE。四头对照用相同样本、提示、保护窗与每头容量；在这个条件下，简单合并导致原基线准确率降低，PACE 的低预算优势仍在。对于较高预算，单屏定位曲线趋近，并不能说四头低保留时的间距会长期保持。曲线也提到固定每头预算与固定总物理条目、固定闪存位宽不同。比较保留率时，应允许各头选择不同位置并记录是否复制原始 KV。若把同一个位置每个查询头都存一份，速度损失包含实现选择，展示出的准确率也可能从更多位置联合覆盖获益。</p>
+<figure><img alt="Table 5 单张 L40、批量八的解码指标" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/8.jpg"/></figure>
+<p>Table 5 纵向是相同 UI-TARS 骨干的实现，横向分别是每输出 token 的解码时间及解码阶段峰值显存。完整缓存 43.15 ms/token、20.473 GiB，PACE 为 25.69 ms/token、16.575 GiB，较全缓存分别减少约 40.5% 和 19.0%。相对于原版 GUI-KV 的 38.71 ms/token，两者差距很大，但它存二十八份 KV；把 GUI-KV 变成四头平均后为 25.83 ms/token、16.574 GiB，与 PACE 分别只差 0.14 ms/token、0.001 GiB，解码峰值甚至在显示精度内略低。STaR-KV 同样用四头，为 26.06 ms/token、16.575 GiB。实验按单次测量中首末 token 时间除一百二十七计算，并在首 token 后重置显存峰值计数；因而首 token、视觉编码、预填充都不属于这个解码子窗。基准只有三个固定输入，每个输入生成一百二十八 token，并在同一批中复制独立请求。该设计适合测设备局部上界，不能据此得到线上混合流量的尾延迟分布。</p>
+<figure><img alt="Table 7 三个批量下解码与全生成的核算" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/11.jpg"/></figure>
+<p>Table 7 横排把 TPOT、解码峰值、总时和全生成显存峰值分为四列，纵向分 batch 1、4、8。全生成时间含视觉编码、预填充、压缩与解码，峰值是在预填充和解码两阶段中取高并含模型权重。输入平均约九千三百三十六提示 token，每条五张图与相同标注历史动作。batch 8 全缓存在 22.15 秒和 30.848 GiB，PACE 在 20.06 秒和 26.987 GiB，降幅 9.4% 和 12.5%；batch 1 全缓存 5.29 秒和 17.378 GiB，PACE 5.08 秒和 16.897 GiB，对照降幅约 4.0% 和 2.8%。表内四头平均 GUI-KV batch 8 解码速度接近 PACE，但总时为 25.22 秒，原生缓存组织也有不同的压缩计算成本。batch 1 两者的 TPOT 顺序反过来，PACE 的 23.62 略慢于同头对照的 23.60。压缩的价值受输出长度、读历史规模与并发影响。比较实际容量时应测首 token 目标、调度未满批、更多并发以及压缩过程中暂存的额外内存，再区分哪些阶段省出来，判断还能否用在高峰。</p>
+<h3 id="section-13">3.5 截图历史案例与低预算失效</h3>
+<figure><img alt="Figure 5 五帧操作历史中的保留遮罩和 Insert 动作" loading="lazy" src="../assets/images/pace-action-critical-gui-kv/12.jpg"/></figure>
+<p>Figure 5 左侧三行将 SnapKV、GUI-KV、PACE 放在同一条 AgentNetBench 场景下，四张历史之后接当前画面，彩色图块表示该位置在至少一层的一头保留。右侧对当前屏幕的 Insert 附近画解码热图，图例标出每视觉块的注意力比例。任务是把已保存截图插入已经打开的 OneNote。SnapKV 提议滚动过去的网页，GUI-KV 提议打开已经打开的应用，只有 PACE 点当前工具栏的 Insert。作者统计目标区域占五张截图总视觉注意力的 4.93%，SnapKV 和 GUI-KV 分别为 0.24% 和 0.38%。案例固定输入历史为 PACE 轨迹之前的响应，便于比较这一步。各策略遮罩是所有层头并集，PACE 四头和对照二十八头的可视覆盖也不应读作一致的物理条目数。注意力变化与正确动作同现，无法独立建立移除每个彩色位置都会造成动作错误的因果结论。线上若要看错误能否恢复，还要让每一步动作真实执行，并追踪从错误页或错误元素回到目标的成功率。</p>
+<p>这个案例也界定了方法的盲点。最有用证据可能位于多帧相同位置，但对应页面状态已改变。时间重排可优先保留当前帧，不过它没有直接比较页面状态是否已失效。另一种失败出现在过低预算：OpenCUA 的 AITW 只留百分之一时低于文本视觉策略的最强对照。可能原因包括长上下文不同内容类型争用、固定年龄规则抑制稀有历史、罕见操作参数不由坐标决定；这些是可验证的假设，论文表格不区分责任。最直接的重跑方式是标注操作依赖当前、历史、文字还是多源，按样本数和动作各子项记录压缩前后错误，避免把同类问题全归因于视觉位置保留不足。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 我的判断</h3>
+<p>PACE 的证据中最可借鉴的是两阶段信息对齐。教师在当前完整上下文生成真实模型动作，得到位置依赖的排序。部署保持完整预填充，只利用可得特征选提示缓存。这样，运行时的选择可以在不增加完整解码教师的前提下更靠近真实任务。离线单屏消融中同时看到低预算的定位提升、换回注意力目标的退化、坐标权重过大时某些任务退化。这些变化说明如何构造监督决定了选择器更擅长哪类动作。它也提示在推荐长历史或检索问答中可针对不同下游任务拟合不同证据排序，统一以效果相同或成本相同的基准评估。若请求主要由语言文本决定，训练最好让对应信号有单独质量标签；若依赖旧行为，应有距当前较远但仍必要的样本，不应完全用时间代替相关度。</p>
+<p>工程验收可以把完整缓存的失败和压缩新增的失败按请求逐一配对。若同一截图完整缓存和各压缩法都找不对按钮，优先修基础模型与解析协议。若只有压缩法在特定年龄、屏幕区域或头数条件下切错，就检查保留位置、原始位置编码和视觉配额。固定候选布局的交换试验能量出相关历史覆盖，到达率回放则判断节省出的容量是否体现在服务层。</p>
+<h3 id="section-16">4.2 局限与后续跟进</h3>
+<ol>
+<li><strong>只有离线动作证据。</strong> 整轨迹级历史对照仍来自给定截图序列，界面不会因输出错一个动作而真实进入另一个状态。需要补上沙箱中可交互的多步任务成功率、纠错次数、平均恢复步数，才能量化缓存策略对实际使用的代价。</li>
+<li><strong>教师与取样存在偏差。</strong> 联合敏感度是当前完整缓存响应下关于单条目缩放的局部导数。对模型自己错选的坐标，它可能追随错误偏好。多位置联合移除也可能改变注意分配，不能对局部敏感度作简单求和。适合按全缓存教师对错双层做控制，跟踪错坐标与动作类别解析失败各自的占比。</li>
+<li><strong>缓存实现和标称预算不同。</strong> GQA 变成展开头后，内存、速度和可访问集合一起变化，比较时须锁定真实头数、绝对字节、可用最大序列与 batch。首 token 使用完整预填充，切换到要求严格 TTFT 的服务时，还应独立跑视觉编码、压缩调度和整请求 P95、P99。</li>
+<li><strong>历史偏置和跨主干仍待实测。</strong> 单屏头迁移到其他测试集仍在同一 UI-TARS。短距离的强新近性在已知轨迹合理，加入较长历史、重复界面、跨页面信息和需要旧对象的动作时可能引入遗忘。重做时固定截图质量和动作轨迹，按必要证据的历史年龄切样本，比较固定时间、只基于内容及二者结合的保留方式。</li>
+</ol>
+<p>可先复核 Table 2 的相同位置对训练和同环境推理，记录 LFS、Joint-KV、同预算及同字节的结果；再在固定全缓存与四原生头上复跑 Table 7 的四种阶段量和不同输出长度，逐阶段找端到端影响。最后，让选择器在相同当前屏幕但替换远程历史中的唯一证据、被重复截图遮蔽或故意模糊的请求上做压力测试，检查“过去正确、当前错误”和“当前正确、过去仍必要”两组，以便直接识别时效先验的边界。上述复现均为可实施的后续步骤，本轮核对原文、实现状态与数值，未执行作者训练或基准。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>MiniMax Sparse Attention 2：从宽头共享 KV 到长上下文的硬件实现 | liuzhao09</title>
+<meta content="MiniMax 第二代面向硬件的稀疏注意力" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / minimax-msa2-sparse-attention</p><h1 class="paper-title">MiniMax Sparse Attention 2：从宽头共享 KV 到长上下文的硬件实现</h1><p class="paper-dek">MiniMax 第二代面向硬件的稀疏注意力</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">长上下文</span><span class="tag">索引前瞻</span><span class="tag">稀疏训练</span><span class="tag">2026-12-08</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>MiniMax；北京大学、浙江大学、清华大学、杭州电子科技大学</dd></div><div><dt>记录日期</dt><dd>2026-12-08</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l1" href="#section-2">2. 方法</a>
+<a class="toc-l2" href="#section-3">2.1 主分支的共享 KV 与宽头注意力</a>
+<a class="toc-l2" href="#section-4">2.2 多头索引与跨头校准</a>
+<a class="toc-l2" href="#section-5">2.3 跨层前瞻与外置 KV</a>
+<a class="toc-l2" href="#section-6">2.4 可学习索引键池化</a>
+<a class="toc-l2" href="#section-7">2.5 稀疏内核与 MagiSparse</a>
+<a class="toc-l1" href="#section-8">3. 实验结果</a>
+<a class="toc-l2" href="#section-9">3.1 主分支与索引校准</a>
+<a class="toc-l2" href="#section-10">3.2 前瞻选择与切换训练</a>
+<a class="toc-l2" href="#section-11">3.3 索引历史增长与池化</a>
+<a class="toc-l2" href="#section-12">3.4 内核与分布式通信</a>
+<a class="toc-l2" href="#section-13">3.5 单 token 检索的窗口相位</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 工程判断</a>
+<a class="toc-l2" href="#section-16">4.2 局限与后续核验</a></nav><article class="article markdown-body"><h1>MiniMax Sparse Attention 2：从宽头共享 KV 到长上下文的硬件实现</h1>
+<p>Xunhao Lai 等人在 MiniMax 提出的 MSA2 延续双分支稀疏注意力，重新设计主注意力的键值布局、全历史索引、跨层提前选块和分布式训练通信。参与机构包括北京大学、浙江大学、清华大学和杭州电子科技大学。原文于 2026 年 12 月 4 日提交至 arXiv，作者报告 MSA2 用于 MiniMax-M4 的各注意力层。<a href="https://arxiv.org/abs/2612.07395">论文入口</a> · <a href="https://github.com/MiniMax-AI/MiniMax-M4">作者团队的 MiniMax-M4 项目</a>。项目可访问，本轮未执行其代码或验证整套训练复现。</p>
+<p><strong style="color:#c2410c">稀疏注意力能限制每个查询读取的 token 数，但理论 FLOPs 减少不会自动带来端到端提速。GPU 上实际效率还受矩阵单元算术强度、特殊函数吞吐，以及计算、通信与内存访问排程共同制约。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<p>长历史注意力在短查询上会反复读取远多于当前活跃证据的上下文。密集注意力把查询与所有可见历史位置配对，计算和活动集规模增长。稀疏模型把任务切成三步。第一步用一个相对便宜的索引器为历史块打分；第二步在分数上选少量候选块；第三步对候选块的完整键和值做多头注意力。在中短序列，分成两次打分带来的额外开销可能已经吃掉一部分收益。在长序列，总历史和总选中块的规模进一步分离。主分支处理有限块，索引却可能还要扫过整个历史。短查询的新 token 再少，也不能把索引成本默认成每次常数。作者就在同一模型的固定新块长度上观测到，历史越长，预填充时间中归给索引的比例越大。若系统只给出总注意力计算量，索引开始主导服务的转折点很难被看到。</p>
+<p>较粗的块容易做规则地址读取，也符合矩阵乘法的数据排布。缺点是一个真正相关的位置会把相邻不相关位置一起带进来。对稀疏率同样的两套方案，细粒度选块更容易减少无关 KV，却会增加块索引数、元数据和分散的加载操作。主注意力如果仍把查询头分配给多套不同的 KV，矩阵核需要在不同 head-group 之间搬来搬去，块切得越细，越难靠单次矩阵乘积摊销地址与读取成本。因此将 sparse mask 从粗粒度改细和能够用足 GPU 不是一回事。论文把原先能够用更紧索引找对象的收益与后续硬件消耗绑定，目标是保留小块给检索质量的好处，同时让注意力核有足够的运算密度。</p>
+<p>还要区分几个经常被混用的缓存尺度。第一种是主注意力每个 token、每一层需要存放的键和值字节。减少 KV 头、改变头维和非旋转值维都会改变它。第二种是索引支路单独维护的索引键。它们可从更早层状态产生，在整段历史上扫描，跟主注意力块被选中后载入的键值用途不同。第三种是 HBM 当前常驻的对象与缓存以外运行时开销。把主 KV 挪到主机内存可能保留全部主 KV 的总逻辑容量，但降低显存里必须常驻的字节。分配图谱、索引层或多并发请求的临时工作区仍然会占显存。论文明确区分相对 M3 的每 token、每层主 KV 体积与索引在序列轴上的四倍压缩，把两者倍数连乘无法直接得到完整模型全系统的显存倍率。</p>
+<p>预填充和解码的服务占比也不同。预填充通常可并行处理一个连续 query chunk，核利用率较高，但长历史下每块查询要扫描大量已经存储的索引键。解码每轮只有少数新位置。当数据挪到设备外，常规做法等本层算出索引再加载选中的主 KV，真正的 attention 要等待两次前置操作。单纯优化 attention kernel 仍可能受这个串行依赖限制。跨层提前获取候选的想法类似给数据输送一个明确的就绪时限。在相邻层之间直接复用候选集合虽然便宜，但某层需要的信息与前一层可能不同。好的前瞻设计必须在索引准确率、等待窗口和参数独立性之间做取舍，并区分训练阶段为了适配前瞻支付的成本与线上每请求能够节省的延迟。</p>
+<p>块筛选本身也是统计估计。对单头来说，把所有 logits 同加一个常数不会改变 softmax 后排名。多个索引头一起跨头做最大值时，这个偏置会改变谁胜出。训练如果只监督每个头内部排序，推理再直接把原始分数跨头比较，就会留下无法从训练损失看出来的尺度漂移。模型规模和训练步数扩大后，原来在局部测试中无害的归一化近似可能变成累积错误。解决方法既可以是在推理重复计算逐头归一化，也可以是在训练时使每头的数值范围可比。论文选择后一条，避免在长历史索引的快速路径上为每头付指数运算和归约开销。主分支依旧要对有效 token 做精确 softmax，索引支路排序允许用近似和较小缓存，所以两个支路的归一化要求并不相同。</p>
+<p>另一个瓶颈在训练。上下文并行把长序列的查询、键和值沿设备切分。因果掩码导致不同位置看到的历史数量不同，分配同样多 token 也不保证单 rank 的可见键工作量相同。偏慢 rank 会拖累同步。主 KV 与索引键之间有各自的投影、交换、得分和梯度依赖，相较密集注意力反向同步更复杂。只报告前向核吞吐无法判断训练是否加快，因为反向的重算、写回、原子累加与通信会消耗同一组 GPU 资源。作者因此分别处理稀疏注意力核、Top-k、KL 以及并行通信，并单独提供关于因果可见性、装箱和通信数量的证据。</p>
+<p>对推荐的长行为序列来说，类似分解可落在多个位置。离线训练要让模型认识较久以前对目标有用的少量历史，在线要在短时延要求下只读对这次候选有帮助的部分。仅按内容相似度挑用户历史时，具决定性的极少数序列事件可能淹没在日常行为里。若换成按会话或时间块先粗选，完整选中块再做候选相关的精确计算，部署前应分别测块选对否与块内模型精度。尤其在一个用户有许多候选的情况下，同一段历史可以复用存储和一些索引结果；不同目标依赖的有效块可能不同，不能从共享历史原始缓冲推断其中候选特定的关注分数也应共享。论文中的前瞻也提供了对应问题的验证方法，即分别记录高召回的候选选块、完成加载的时刻和目标注意力真正消费的时刻。</p>
+<p>这些结构改动不是同一个微基准上的独立开关。部署中的 M4 同时使用主注意力构型、压缩索引、前瞻和定制算子。论文采用小规模结构消融、大规模训练切换、单算子效率、并行微批和长上下文检索几个证据层级。读实验时，模型分别适用的配置与对应的分母需要和指标一起保留。跨层前瞻、索引压缩与稀疏注意力核各自解释了部分收益，组合可行性的证据来自作者报告的 M4 应用，整机服务的实际收益仍要用统一请求负载和质量条件来测量。</p>
+<h2 id="section-2">2. 方法</h2>
+<h3 id="section-3">2.1 主分支的共享 KV 与宽头注意力</h3>
+<figure><img alt="Figure 1 MSA2 总体方法" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/1.jpg"/></figure>
+<p>左图展示第 n−2 层的 MoE 前残差沿紫色支路进入第 n 层的索引器。浅层位置只是在数据已可得到的时点启动目标层索引，第 n 层仍然保留自己的索引投影。中间图把查询与索引键分开，经过归一化和位置旋转，键在序列轴经过 Softmax Pool，再形成跨头块得分与 Top-k 块编号。编号连到右图主分支，控制哪些完整历史块进入主稀疏注意力。右图下方的当前层状态产生一套共享 KV 和多个查询头，同一套选块和 KV 供各头计算权重。主分支和索引分支并没有把压缩后的索引键送进最终值求和。图中两条不同颜色和位置的投影可用来定位三种常见实现错误：用池化后的值做最终聚合，让主注意力提前两层读状态，以及以早层的 Top-k 输出直接替代后层独立索引。后一节的实验发现直接跨层移植会让检索掉点，能够解释作者保留独立参数的选择。注意力输出线性投影后仍接回本层主计算，右侧的旋转标记只指示键查询相关的维度，不意味着值也被位置旋转。</p>
+<p>主分支扩大查询头数和头维，使用 <strong>128 个查询头、同层一个共享 KV 的 MQA</strong>。原文主配置块长 16、Top-k 为 128，名义预算为 2048 个历史位置。较少的独立 KV 可以为同一个地址加载提供更多头共用而增加算术强度。作者还消除值端旋转，用键里的非 RoPE 子空间充当值。式 2–3 写为</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathbf k_j&amp;=[R_j\mathbf c^R_j;\mathbf c^N_j],\qquad \mathbf v_j=\mathbf c^N_j,\\
+\mathbf o_{h,i}&amp;=\sum_{j\in S_i}\operatorname{softmax}_{j\in S_i}
+\left(\frac{\langle\mathbf q_{h,i},\mathbf k_j\rangle}{\sqrt{d_h}}\right)\mathbf v_j .
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$j$</span> 是历史位置，<span class="math-inline">$i$</span> 是当前查询位置，<span class="math-inline">$h$</span> 是主查询头，<span class="math-inline">$R_j$</span> 是位置旋转，<span class="math-inline">$\mathbf c^R_j$</span> 和 <span class="math-inline">$\mathbf c^N_j$</span> 分别代表旋转与非旋转子空间，<span class="math-inline">$d_h$</span> 是键与查询的头维，<span class="math-inline">$S_i$</span> 是索引挑选块展开成的有效 causal token 集，<span class="math-inline">$\mathbf o_{h,i}$</span> 是聚合后的头输出。主键在 256 维头里对 64 维施加 RoPE，非旋转的 192 维充当值，省去在值路径存储或反转旋转部分。粗看只是减少存储，实际控制点还在共享表示的容量。128 维时共享策略在几项通用任务上有退化，扩大到 256 才避免这一组合在作者消融里的多项损失。块内注意力的归一化仍然仅在选中集合内计算，索引没有找到的远程块无法靠这一步补救。</p>
+<h3 id="section-4">2.2 多头索引与跨头校准</h3>
+<p>索引器把当前查询投成 16 个头，缓存单组 128 维索引键，先低精度点积，再做头和块内位置的双重最大。可将式 4、5、8 的选块关系写为</p>
+<div class="math-display">$$
+\begin{aligned}
+s_{h,j}&amp;=\frac{\langle\mathbf q^I_h,\mathbf k^I_j\rangle}{\sqrt{d_I}},\\
+s_b&amp;=\max_{h\leq H_I}\max_{j\in B_b}s_{h,j},\qquad
+\mathcal I=\operatorname{TopK}_{b}(s_b,k).
+\end{aligned}
+$$
+</div>
+<p>符号解释：索引查询 <span class="math-inline">$\mathbf q^I_h$</span> 与键 <span class="math-inline">$\mathbf k^I_j$</span> 经过独立投影、归一化和 RoPE，<span class="math-inline">$d_I$</span> 为索引头维，<span class="math-inline">$H_I$</span> 为索引头数，<span class="math-inline">$B_b$</span> 是第 <span class="math-inline">$b$</span> 个原始块，<span class="math-inline">$k$</span> 为块数预算，<span class="math-inline">$\mathcal I$</span> 为选择出的块编号。部署主分支把一组索引块共享给各查询头，但索引器仍能由多个头考察一块。一处特别有用的位置可以把整块保留下来。跨头最大值也使一个偏高的索引头很容易主导选择，必须在训练时约束尺度。</p>
+<figure><img alt="Figure 2 多头索引的共享 LSE 训练" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/3.jpg"/></figure>
+<p>图左上是逐头 KL 的朴素版本。每个索引头在分数行里分别减自己的 LSE，因此把同一头的所有 logits 抬高并未改变这头的任何概率。右上双柱示意中，这种偏移会让未归一化最大值集中到高偏置的第二头，逐头 softmax 后却可以换成第一头。训练目标若看不见行偏移，训练早期的可用分数也不能给后期稳定性背书。左下把学生头放到共同的 LSE，主分支作为教师的头内分布与分组方式保持原样，并在下传之前停止梯度。学生只有在跨头尺度也协调时才能达到同样训练目标，右下的两种挑头顺序因而一致。共享 LSE 的效果在实验章还有大尺度训练对照。得分和训练目标都用已经选中的历史集合，这让索引只在可观察的候选邻域收到教师信号，复现时需要确认对被排除的历史对象使用了怎样的候选覆盖与探针。</p>
+<p>式 9–10 把主分支的多个查询头分给每个索引头，教师使用头组平均的主注意力。可记每个主查询头的打分为 <span class="math-inline">$a_{\ell,j}$</span>。</p>
+<div class="math-display">$$
+\begin{aligned}
+p_{h,j}&amp;=\frac{1}{|\mathcal H_h|}\sum_{\ell\in\mathcal H_h}
+\operatorname{softmax}_{j\in S}(a_{\ell,j}),\\
+\hat p_{h,j}&amp;=\operatorname{softmax}_{j\in S}(s_{h,j}),\qquad
+\mathcal L_{\mathrm{distill}}=\frac{1}{H_I}\sum_h D_{\mathrm{KL}}(p_h\Vert\hat p_h).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal H_h$</span> 是交给索引头 <span class="math-inline">$h$</span> 的一组主分支头，<span class="math-inline">$S$</span> 是当前训练用于对齐的选中位置集，<span class="math-inline">$a_{ell,j}$</span> 是相应主注意力分数，<span class="math-inline">$p_{h,j}$</span> 与 <span class="math-inline">$\hat p_{h,j}$</span> 是教师与单头学生在该集合的分布，<span class="math-inline">$D_{\mathrm{KL}}$</span> 是 KL 散度。教师概率和送给索引的隐藏状态停止梯度，计算分工为主模型仍由语言建模目标训练，索引支路由教师分布监督。</p>
+<div class="math-display">$$
+\begin{aligned}
+L_h&amp;=\log\sum_{j\in S}\exp(s_{h,j}),\qquad\pi_h=\operatorname{softmax}_h(L_h),\\
+\bar L&amp;=\log\left(\frac{1}{H_I}\sum_h\exp(L_h)\right),\\
+\mathcal L_{\mathrm{KL}}&amp;=\mathcal L_{\mathrm{distill}}+D_{\mathrm{KL}}(u_{H_I}\Vert\pi)\\
+&amp;=\frac{1}{H_I}\sum_h\sum_{j\in S}p_{h,j}\log\frac{p_{h,j}}{\exp(s_{h,j}-\bar L)} .
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$L_h$</span> 为每个索引头的 log-sum-exp，<span class="math-inline">$\pi$</span> 为由这些数得到的头分布，<span class="math-inline">$u_{H_I}$</span> 为均匀头分布，<span class="math-inline">$\bar L$</span> 是共享归一化量。最后的求和同时覆盖所有索引头和选中的位置，<span class="math-inline">$\exp(s_{h,j}-\bar L)$</span> 是式 12 的有效学生分数。正则鼓励每头 LSE 一致，当完全相等时，按跨头归一化概率与原始 logits 排序得到等价的最大值顺序。训练正则只能在实际样本与选中集合上施加，推理删除逐头 LSE 后仍要通过边界样本检查 Top-k 换位。</p>
+<h3 id="section-5">2.3 跨层前瞻与外置 KV</h3>
+<figure><img alt="Figure 4 跨层前瞻的解码时间线" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/5.jpg"/></figure>
+<p>上半图从左到右画 main stream、辅助流和 copy engine。最朴素的逻辑是本层索引算完，将命中的历史主 KV 从主机侧送来，然后本层 attention 才能执行。辅助流可以跑独立的共享专家，但这没有消除该层主注意力之前的阻塞。下半图把第 n 层索引器放在 n−2 层附近执行，随后让拷贝机在中间层的计算窗口里读取第 n 层所需的块。主流开始第 n 层 attention 时，匹配块已由前置依赖保证可用。这个调度接近数据搬运项全部隐藏的情况，前提是工作负载、传输带宽、等待时隙和两个流能够并行。不同设备拓扑以及各层 MoE 的执行时长会改变可以覆盖的时间长度，也会改变尚未完成传输的比例。时间线还表明提前处理的是索引分数与加载请求，主算子仍然消费第 n 层自己的 KV。图中的二层距离在质量和可利用的窗口之间折中，图上不直接给出随着并发变化的端到端延迟曲线。</p>
+<div class="math-display">$$
+\mathbf x^I_n=
+\begin{cases}
+\operatorname{RMSNorm}_n(\operatorname{stopgrad}(\mathbf x'_{n-m})), &amp; n\geq m,\\
+\operatorname{RMSNorm}_n(\operatorname{stopgrad}(\mathbf x_n)), &amp; n&lt;m .
+\end{cases}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$n$</span> 是当前索引目标层，<span class="math-inline">$m$</span> 是提前层数，<span class="math-inline">$\mathbf x'_{n-m}$</span> 是先行层 MoE 前残差，<span class="math-inline">$\mathbf x_n$</span> 是浅层回退使用的本层输入，<span class="math-inline">$\operatorname{RMSNorm}_n$</span> 为目标层自己的归一化。默认 <span class="math-inline">$m=2$</span>。式 14 只改变输入来源，之后的索引投影、RoPE、块评分与主注意力照各层自己的参数执行。浅层边界回退使索引不会引用未存在的层。训练中重新适配先行状态到现层教师；推理中的时间关系依赖此前层是否已经可供异步读取。完全外置主历史的说法对应解码的历史 KV 常驻位置，活动选中块仍需进入 GPU，索引分支也有自己的常驻历史成本。</p>
+<h3 id="section-6">2.4 可学习索引键池化</h3>
+<figure><img alt="Figure 8 Softmax Pool 与窗口级蒸馏" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/9.jpg"/></figure>
+<p>左上展示原始 16-token 块里的四个窗口。若直接平均每个窗口中的键，单个显著键会与其他方向相互抵消，右侧柱子上的窗口得分峰值被压低。左下的共享探针使用窗口内 softmax 得到不均匀权重，压缩键有机会接近显著位置。右侧用蓝紫色支路表示压缩后的索引学生，先在投影后的键空间池化，再根据查询打分；教师仍在完整主 KV 上算标准注意力，将归一化后的位置概率加在一起得到窗口概率。两种求和的顺序不交换，窗口 KL 正是训练学生连接这两个尺度。右上红色框单独画出查询附近的本地块，其中后续位置即使落在同窗也不能泄漏到过去的查询，因此从这项 KL 排除。局部访问路径与历史块打分要分别保留。池化探针在每层学习一个适用于多个 query 的偏好，运行时缓存可以只存一份 pooled key，但某个稀有查询真正偏爱的方向未必是这份共享探针最大程度保留的方向，后面相位诊断正好能看到这种信息损失。</p>
+<div class="math-display">$$
+\begin{aligned}
+w_j&amp;=\operatorname{softmax}_{j\in W_g}\left(\frac{\langle\hat{\mathbf q},\mathbf k^I_j\rangle}{\sqrt{d_I}}\right),\\
+\bar{\mathbf k}^I_g&amp;=\sum_{j\in W_g}w_j\mathbf k^I_j .
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$W_g$</span> 是第 <span class="math-inline">$g$</span> 个连续的四位置窗口，<span class="math-inline">$\hat{\mathbf q}$</span> 是共享可训练探针，<span class="math-inline">$\mathbf k^I_j$</span> 是旋转后索引键，<span class="math-inline">$w_j$</span> 是窗口内权重，<span class="math-inline">$\bar{\mathbf k}^I_g$</span> 是该窗口缓存的代表键。式 17 对序列维压缩，保留的查询仍可跨窗口比较；原始主缓存不会被此加权平均覆盖。初始化使用校准查询的平均值，继续训练再联合更新探针与索引投影。</p>
+<div class="math-display">$$
+\begin{aligned}
+P_{h,g}&amp;=\sum_{j\in W_g}p_{h,j},\qquad \tilde P_{h,g}=\exp(\bar s_{h,g}-\bar L),\\
+\bar L&amp;=\log\left(\frac{1}{H_I}\sum_h\sum_{g:W_g\subseteq S}\exp(\bar s_{h,g})\right).
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$P_{h,g}$</span> 为教师在窗口中保留的注意力质量，<span class="math-inline">$\bar s_{h,g}$</span> 为学生查询与池化键的点积分数，<span class="math-inline">$\tilde P_{h,g}$</span> 是共享归一化后的有效窗口分数，<span class="math-inline">$S$</span> 排除可能含未来键的局部块。式 18 的两侧代入共享 KL，保持不同索引头的尺度也继续约束窗口排序。索引块打分最终仍映射到原块，读入主支路的是其真实键和值。固定窗口长度决定缓存和近似的折中，也让边界位置需要作为一个明确的质量切面。</p>
+<h3 id="section-7">2.5 稀疏内核与 MagiSparse</h3>
+<p>一个查询组在读取同一组 KV 后执行两次主要矩阵乘法，可用式 19 与 22 的关系观察算力和特殊函数成本。</p>
+<div class="math-display">$$
+\begin{aligned}
+F_{\mathrm{MMA}}&amp;\simeq 2H_qNkB(d_h+d_v),\qquad N_{\exp}=H_qNkB,\\
+\frac{F_{\mathrm{MMA}}}{N_{\exp}}&amp;\simeq 2(d_h+d_v),\qquad \frac{F_{\mathrm{MMA}}}{\mathrm{IO}}\simeq\frac{2G(d_h+d_v)}{s_{\mathrm{KV}}}.
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$H_q$</span> 是查询头数，<span class="math-inline">$N$</span> 是查询 token 数，<span class="math-inline">$k$</span> 是选块数，<span class="math-inline">$B$</span> 是块内 token 数，<span class="math-inline">$d_h$</span> 与 <span class="math-inline">$d_v$</span> 是键和值维，<span class="math-inline">$F_{\mathrm{MMA}}$</span> 是前向有用矩阵 FLOPs，<span class="math-inline">$N_{exp}$</span> 是所需指数计算的近似次数。<span class="math-inline">$\mathrm{IO}$</span> 是实际字节传输量，<span class="math-inline">$s_{\mathrm{KV}}$</span> 是每个选中 KV token 的字节，<span class="math-inline">$G=H_q/H_{\mathrm{KV}}$</span> 是每个 KV 组共享的查询头数。第二个比值近似用于选中 KV 读取占主要 IO 的情形。宽维可用每次指数计算摊更多乘加量；共享 KV 减少获取历史时必须重读的数据。作者将 softmax 与下一批 MMA 局部重叠。反向使用精度约束下的累加、重算和向量化写回；损失核还对索引键存储压缩布局直接访问。Top-k 内核把低精度分数和候选索引配成便于并行选择的表示，保留自适应门限且有重新选择逻辑，避免固定阈值丢弃有效候选。</p>
+<figure><img alt="Figure 15 MagiSparse 前向与反向排程" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/13.jpg"/></figure>
+<p>前向的计算和传输两行表明，索引 Q/K 投影结束后可开始交换索引键，同时运行主 Q/K/V 投影。接下来索引评分与 TopK 和主 KV 交换交错，最终主稀疏注意力必须同时等到块编号和有效 KV。图下采用重算注意力并且无 KL 预取，顺序先由主 Q/K/V 重算出发，传输线交错安排主缓存与索引缓存；重算完注意力，再完成输出投影与稀疏注意力的反向，索引 KL 反向可与主 dKV 归约部分重叠，索引 dK 归约在后段。箭头表示就绪依赖，因此改动通信算子的执行次序不能跨越实际数据未就绪的边。MagiSparse 还以因果可见长度做分片负载平衡，允许同一 rank 上来自同样文档的 query chunk 共享一份前缀，减少重复 KV 交换。相较把全历史等量广播，按可见范围裁剪具有较稳定的节约；按本 rank 条目 Top-k 的并集进一步裁剪，能剩多少取决于同一 rank 上的查询是否反复使用同一片上下文。分层交换先按节点去重，再归并跨节点数据，通信热点的预期下降不能直接当成训练 step 时间的同等降幅。</p>
+<h2 id="section-8">3. 实验结果</h2>
+<h3 id="section-9">3.1 主分支与索引校准</h3>
+<figure><img alt="Table 1 头维和 KV 共享的小模型消融" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/2.jpg"/></figure>
+<p>每个横向大栏对应一种头维，栏内比较独立键值与共享键值。作者锁住小模型的有效计算、激活参数与每 token 每层 512 个缓存元素，所以两栏查询头数也一起变化。128 维用 64 个查询头，并分别对照 2 个独立 KV 组和 4 个共享表示组。256 维用 32 个查询头，并对照 1 个独立 KV 组与 2 个共享组。共享这里指用同一潜在向量的非旋转部分充当值。128 维从独立换到共享时，MMLU 从 48.0 降至 46.8，GSM8K 从 35.2 降至 31.6，但 RULER-32K 多键检索由 70.0 提到 78.2。256 维下两类指标总体更能兼容，共享时 MMLU 50.3 高于独立的 48.8，RULER-32K 多键检索 80.5 高于 79.0，FWE 93.4 对 85.4。底部 PPL 越低越好，并没有和 RULER 每列同向变化。固定缓存口径支持宽头共享的选择，不能从各栏交叉读出一个纯头维变化效应。部署 M4 用的宽头单 KV 又进一步改变了主分支布局，消融是支持其选型的代理而非直接的 M3→M4 质量比较。</p>
+<p>表 2 另比较在单共享 KV 与 128 query heads 下，256 维 VO-RoPE 与无旋转值的 192 维方案。结果多项通用与长上下文检索接近，模型因此用无旋转值绕开反旋转数值误差。跨层共享对照仍是另一轴。附录 B.3 说明把一份 KV 表示交给多个层会改变不同层的表示自由度，即使字节预算能够对齐，所以这里的每层共享架构不能等价改写为跨层共享。报告主缓存倍率时采用作者明示的每 token 每层口径。</p>
+<figure><img alt="Figure 3 大模型训练中的跨头 LSE 对照" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/4.jpg"/></figure>
+<p>左面的两个面板在第 24 与 48 层对照训练前和继续 100B token 后的索引器 LSE。横轴是图中用于观察长历史增长的对数位置尺度，后续缺少正则的红线不但整体移位，还在远段以不同斜率变化。右侧三个 RULER-32K 面板共同给出多键、变量跟踪和问答分数随训练 tokens 变化。没有正则时多键约从 0.55 掉到 0.15，变量跟踪与问答在后半段也下滑。共享正则的紫线相对稳定，但多键曲线仍有局部波动，说明单看整体语言建模损失很难判定索引目标是否在正确工作。它与 Table 3 的对照角度不同，表 3 在已经训练的检查点以每个 query 128 个块检查省略归一化，平均得分召回由 90.68% 变成 90.40%，整体换块率仍为 13.24%，且靠近选块边界的换块率远高于排名前 32。从单次探针对主质量的轻微影响推断长训练窗口持续安全，会忽视图中累积的跨头尺度漂移。复现时至少同时保留分头 LSE 分布、块级换位和困难长历史的检索结果。</p>
+<h3 id="section-10">3.2 前瞻选择与切换训练</h3>
+<figure><img alt="Table 5 无额外训练的上下文前瞻位置比较" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/6.jpg"/></figure>
+<p>四行固定为没有以 lookahead 训练过的同一检查点，改变目标层索引器读取状态的位置。无前瞻的 RULER-32K MK 是 81.80%，提前一层的 pre-attn 变成 74.80%，提前两层分别以 MoE 前与 attention 前的残差作为输入，降到 70.20% 与 70.00%。QA2 在 50–51% 周围变动，SWE-bench Verified 的最高输出反而来自训练外两层 pre-attn 的 25.76%，对照 24.75%。agent 轨迹 PPL 的四行相差小于 0.001，整体语言拟合指标相对不敏感。对选型而言，较早取数有更长数据加载窗口，MK 的即时损失却很明显。表里 70.20% 代表同一已有权重未经改训就更换输入，不能套给部署检查点。若把表中某行只当速率调参直接上线，需要在本模型的困难历史样本上重测；反过来，如果额外训练不可承受，部署可以保持原层索引，仍用有限缓存和传输策略单独比较成本。</p>
+<figure><img alt="Figure 6 前瞻改训后损失与检索轨迹" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/7.jpg"/></figure>
+<p>三个面板以切换时刻为原点，并按之后又训练了多少 token 展开。切换在大规模训练的 14.5K iterations，索引器本层投影、归一化、优化器状态和学习率安排继续使用。左侧语言损失在匹配批上的平均差仅约 0.002，随后沿下降趋势；中间梯度范数短时冲到约 0.19，说明更换输入真的改变了索引适配工作，随继续训练逐步回落。右侧 32K 多键任务在第一次切换后评估已匹配高位基线，128K 的虚线先有下沉，然后逐步回到目标区间，作者报告在 17.5K iterations 到 99.8%。这种恢复是对应训练中的检查点和任务。还要区分 Table 5 的 81.80% 一组是用于无训练预筛的另一检查点，图 6 里的曲线从已经接近饱和的阶段切换；把表内差值与图终值相减不能估计一个同样本的净提升。成本核算应保存切换到验收的训练规模，同时与单纯增加 HBM 或减少并发的方案匹配质量比较。</p>
+<h3 id="section-11">3.3 索引历史增长与池化</h3>
+<figure><img alt="Table 6 无索引压缩时固定 16K 新块预填充" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/8.jpg"/></figure>
+<p>表中列名是已有的历史长度，输入的新块始终 16K token，所以扫描对象增长来自历史变长。64K 时索引 27.5 毫秒，占 165.5 毫秒的 16.6%；512K 时索引 141.8 毫秒，占 279.8 毫秒的 50.7%；1008K 时索引 268.3 毫秒，占 406.3 毫秒的 66.0%。两端的总时间相差约 241 毫秒，索引单项也增加约 241 毫秒。余项在这组展示的数字上近似持平，这解释了为什么只提高主稀疏注意力算子表现难以控制百万 token 预填充。这里记录的是压缩之前、作者的大模型设置、固定新块下的平均类时间，没有给出开启池化之后同一表格的完整对应序列，也没有在线请求排队、前缀复用或 decode 时的时间构成。判断是否值得提高压缩率，应先在本工作负载检索这些长度占比与实际命中块，不应从极长历史上的 66.0% 直接代入常见短请求的收益估计。</p>
+<figure><img alt="Table 7 24K 多类任务的无训练索引压缩比较" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/10.jpg"/></figure>
+<p>表 7 是在未经过压缩训练的检查点上，把索引键直接做四倍 Softmax Pool，并用校准查询均值给探针初始化。八个 RULER-24K 截面每个用 500 例并取 exact match。MK 从 98.60% 增至 99.20%，MQ 从 99.90% 到 100.00%，QA1 由 72.00% 到 73.40%，但 FWE 从 99.47% 到 98.73%，MV 从 97.65% 到 96.50%，VT 两者同为 100.00%。这些小变动说明探针初始化在这一长度可以保留很多检索能力，各任务有得有失。它比固定均值更能保护显著位置，仍无法说明所有文档长度或所有精确位置都安全，表格未提供这组小差异的显著性区间。附录的 128K 相位测试和这里同属窗口敏感问题，但样本构造不同，且较长历史带来的候选竞争不同；验证成本受限时可将 24K 做连通性烟测，把长上下文和点状证据作为正式验收项。</p>
+<figure><img alt="Figure 10 池化切换后的长内容任务" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/11.jpg"/></figure>
+<p>四个子图共用训练 token 横轴。灰线是切换前，红线是开始使用四倍索引压缩并继续训练之后。RULER-256K 的首次红点约在 77%，低于切换前约 79–80%，随着训练恢复到近 80%。RULER-512K 和 LongBio-512K 都有更明显的初期下探，前者最低约 70%，后者约 64%。图右 MRCR-512K 没有同样的单调恢复形态，作者描述为在其波动区间保持稳定。§3.4.3 给出前三项在约 420B token 内回到或略超过切换前水平，与只看 24K 无继续训练结果的判断不同。正文还报告全局梯度范数约 160B token 后回到预切换水平；任务恢复周期更长，范数恢复不能单独当成检索通过。若以已有模型改造，应用方需要知道是否能负担这样的额外训练预算，以及中间阶段大幅回退的任务是否具有业务影响。</p>
+<h3 id="section-12">3.4 内核与分布式通信</h3>
+<figure><img alt="Figure 13 四种工作负载的稀疏注意力核吞吐" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/12.jpg"/></figure>
+<p>横轴把 BF16 训练前向、训练反向、FP8 prefill 与 FP8 decode 分开，柱高是有用稀疏注意力 FLOPs 的 TFLOP/s 相对 MSA 基线。MSA2 在四组分别为 3.98、1.54、4.48 和 8.00 倍。反向包含概率重算时的有用 FLOPs，涉及梯度聚合与数据回写；因此前向与反向的倍数差异符合两类瓶颈不同。V4-Pro CSA 在图中的 FP8 decode 达 6.30 倍，显示参照范围包含其他稀疏执行实现，不止一种基线。作者对各方法使用相应模型头配置，这个对照刻画整套主分支与内核的有效吞吐，无法隔离某个 warp 调度的单独因果贡献。计量对象没有包括输出 token 的全部模型算子，也没有把索引扫描、Top-k、专家计算、主机拷贝、调度和队列都算入同一个时间。应把四个数字写成算子阶段比值。完整模型的 tokens/s、TTFT、TPOT 或 P99 要按请求长度、并发、实际质量水平和缓存策略重新测。即使 kernel faster，归到整个请求上的改善也受原耗时占比约束。</p>
+<figure><img alt="Figure 17 CP64 中每个 rank 的 KV 通信" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/14.jpg"/></figure>
+<p>横轴是上下文并行的 64 个 rank，纵轴是每 rank 的通讯 token 数。全 KV 几乎为水平黑线；只传变化长度与因果掩码下可见部分后，红线在较早 rank 更高并总体下降；以每个 rank 的 Top-k 块并集再进一步裁剪，紫线整体更低。阴影给出所有层及 1,000 个 512K packing 微批上的 P10 到 P90，中心线是均值。以全量 KV 为基线，两种方法的通信体积降低 68.7% 与 79.6%。这两个百分比具有共同分母，绝不能把 79.6% 当成在因果裁剪后的额外节约。短上下文中不同查询的 Top-k 取并集后可能覆盖大部分可见历史，扩展到其他微批包装或其他序列长短组合时需要重算；图 16 就显示不同 query chunk 范围的可见并集仍可能超过九成。图 18 在节点流量层面另观察直接、两层、三层分级交换，1000 个微批的平均 per-rank 最大值分别约 266.9K、51.4K、39.2K token。发送量、最慢 rank 流量和真实训练 step 吞吐是三个观测量，不能将比例互相代用。</p>
+<h3 id="section-13">3.5 单 token 检索的窗口相位</h3>
+<figure><img alt="Figure 27 固定窗口下的单 token 检索相位" loading="lazy" src="../assets/images/minimax-msa2-sparse-attention/15.jpg"/></figure>
+<p>作者将四 token 的键值记录区平移零至七个 token，不改目标记录内容和查询，以 128K 序列长度构造两个完整窗口周期。左图对同一作者检查点，在推理时关闭压缩的各相位保持约 97.2% 平均；开启全部 68 层索引器的四倍压缩，均值降到 68.2%，相位零和四最高，靠近窗尾则下降。右图在 Qwen3.8-Flash-Next 的 AvgPool 上做同类构造以观察现象，使用它自己的 tokenizer。右侧的 77.2% 和 29.8% 等点支持该相位风险并非 Softmax Pool 特有，但左右两图模型和分词不同，不能以均值进行池化方法排名。附录图 28 用一条轨迹显示窗口移动后近邻变化会让目标键权重与 pooled logit 同时改变。一个五层保留未压缩的补救，在同一 800 提示集合中由 596/800 恢复到 747/800，完全未压缩为 756/800。五层排序用从这 800 条中抽出的 200 条校准集，汇报分母是整组 800，因此还需独立集验证选层收益。部署仍默认各层压缩。对于客户主体编号、精确哈希或某个罕见用户名等不应模糊匹配的任务，可用不同 padding 相位和重复窗长度作为实际验收维度。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 工程判断</h3>
+<p>MSA2 把架构修改和硬件瓶颈对应起来。宽头、共享 KV 与细块共同提升主路径可利用计算；跨头 LSE 在训练处理数值尺度，使推理的索引打分可以直接使用原始 logit 的最大值；部分索引序列压缩减少长历史扫描；层前瞻把候选和搬运变为可提前消费的依赖；MagiSparse 通过负载分配与通信重叠处理训练成本。各项对照在不同层级提供证据。最有说服力的例子是同一大模型前瞻切换过程中，32K 和 128K 的恢复步长不同，以及压缩切换后 512K 的质量落后于语言损失与梯度信号恢复。在复用方法时，这两组曲线提示系统验收要由真实困难样本决定，特别是最长历史下的少量尖锐信号。</p>
+<p>推荐里的长历史稀疏访问可先做到可观测，再做部署。用旧模型注意力作为教师，按用户、候选请求和任务目标构造块层说明。先做相同候选批的历史命中与目标分数离线重放，量出同用户候选之间需要的历史位置有多少重叠。再实现索引和载入阶段的跟踪，区分已有可用索引但载入未完成、索引本身未包含有效块、主注意力给有效块的条件权重仍弱三个故障。只复用原始行为缓存时，对每个候选特定的表示依然单独保留。若能提前知道下一阶段候选类别，也可尝试加载某类历史需求的物理块，前提是预算控制、超时回退和质量切面一起上线观测。</p>
+<h3 id="section-16">4.2 局限与后续核验</h3>
+<ul>
+<li><strong>内核到服务的边界。</strong> Figure 13 的四种比值基于有效算子 FLOPs，并允许各实现采用自己的头配置。可复现的第一步是用同 GPU、同请求集合与固定缓存设置测 kernel、索引扫描、块加载及调度各分项，然后在同到达率比较完整 token 延迟与成功吞吐。只有分项时间和总体时间均有实测，才能判断原瓶颈是否迁移到 MoE、链路或主机内存。</li>
+<li><strong>恢复曲线的计算成本。</strong> 前瞻和索引键压缩不一定是对现成权重可无训练启用的优化。压缩在不同长度上的恢复期不等。可先锁定同检查点与相同数据长度，再试无训练、短继续训练及完整继续训练；登记校准集、训练 token、长上下文指标与资源占用，估算可发布的最早版本。</li>
+<li><strong>固定窗的相位风险。</strong> 概率质量在窗口内的尺度相异，单 token 目标位于窗首或窗尾时模型能否看到证据差异明显。可扩展到不同 tokenizer、不同记录类型、未用于选五层的测试集合，比较分组召回与稀疏候选的真实覆盖。补救部分关键层可以换回准确率，代价是额外索引缓存和扫描。</li>
+<li><strong>通信外推。</strong> CP64 的可见 KV 与 512K packing 微批分布不是所有拓扑代表。前瞻运行还受实际可用于重叠的计算、卸载 DMA 和数据链路容量影响。实验应分别保留每 rank 的发送量、等待时段和 barrier 尾部，另按上下文长度与节点规模建立曲线。</li>
+<li><strong>分母与独立复现。</strong> 主 KV 每 token/每层的体积、索引键序列比例和 HBM 常驻缓存都不同，端到端容量应把请求并发、索引项、显存暂存和 CPU 历史放进同一账本。作者给出 MiniMax-M4 项目入口，本轮未重跑其训练、算子或服务实验，厂内模型架构和端到端线上结果按作者的公开证据范围理解。</li>
+</ul></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
