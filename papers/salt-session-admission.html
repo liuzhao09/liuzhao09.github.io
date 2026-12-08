@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>SALT｜用会话准入保护多轮大模型推理的前缀缓存 | liuzhao09</title>
+<meta content="用受控过载试验拆出缓存崩溃与会话排队的贡献，并核对有效吞吐分母。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / salt-session-admission</p><h1 class="paper-title">SALT｜用会话准入保护多轮大模型推理的前缀缓存</h1><p class="paper-dek">用受控过载试验拆出缓存崩溃与会话排队的贡献，并核对有效吞吐分母。</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">推理服务</span><span class="tag">会话准入</span><span class="tag">前缀缓存</span><span class="tag">2026-12-09</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>哈尔滨工业大学、哈尔滨工业大学（深圳）</dd></div><div><dt>记录日期</dt><dd>2026-12-09</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 短时过载怎样留下长尾</a>
+<a class="toc-l2" href="#section-3">1.2 共享 KV 池里的放大效应</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 只在首轮排他的队列模型</a>
+<a class="toc-l2" href="#section-6">2.2 网关、生命表与会话窗口</a>
+<a class="toc-l2" href="#section-7">2.3 生命周期平均与统计裕量</a>
+<a class="toc-l2" href="#section-8">2.4 空闲折算与紧急制动</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 负载、基线与硬件</a>
+<a class="toc-l2" href="#section-11">3.2 吞吐、崩溃与拒绝的分母</a>
+<a class="toc-l2" href="#section-12">3.3 首轮时限与过载后的队列</a>
+<a class="toc-l2" href="#section-13">3.4 缓存与窗口的机制干预</a>
+<a class="toc-l2" href="#section-14">3.5 泛化对照和模拟校准</a>
+<a class="toc-l1" href="#section-15">4. 总结</a>
+<a class="toc-l2" href="#section-16">4.1 会话是否接纳和引擎有没有恢复要分别测</a>
+<a class="toc-l2" href="#section-17">4.2 局限与后续跟进</a></nav><article class="article markdown-body"><h1>SALT｜用会话准入保护多轮大模型推理的前缀缓存</h1>
+<p>Jie Dai、Meng Hao、Weizhe Zhang、Jiaxi Li、Hongwei Yang、Hui He、Desheng Wang，哈尔滨工业大学与哈尔滨工业大学（深圳）。论文 v1 于北京时间 2026 年 12 月 7 日提交，列入美东 12 月 8 日公告。作者仓库当前仅见 README，代码标为待发布。本轮读原文并复核图表，未复跑 GPU 实验。<a href="https://arxiv.org/abs/2612.11196">论文原文</a> · <a href="https://github.com/Dreamer-HIT/SALT">作者项目</a></p>
+<p><strong style="color:#c2410c">一次过载把复用前缀赶出显存后，即使到达率已经回到平时，引擎仍可能不断重复做预填充。即使窗口控制住显存，超额会话如果排在网关，恢复期的用户仍需等待之前积压的会话。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 短时过载怎样留下长尾</h3>
+<p>多轮 Agent 会话不是一组相互独立的短问答。第一次生成可能只用用户的任务描述，随后若经历资料检索、工具调用及进一步交互，每个新请求往往会重复提交历史内容和新输入。此时推理侧效能依赖两类不同时间的资源：当前执行的请求需要保存 KV，已经结束该轮但稍后可能回来的一段会话，也需要缓存它此前算出的前缀。对用户来说，两个请求之间可能什么都没发生；对服务端来说，正是在这段空闲里，复用价值和新请求的分配同时竞争显存。只按当前 HTTP 请求数估算并发，无法反映稍后会回来的会话数量。</p>
+<figure><img alt="Figure 1：过载结束后的吞吐、前缀命中和首轮时延" loading="lazy" src="../assets/images/salt-session-admission/1.jpg"/></figure>
+<p>Figure 1 按同一时间轴展示合成负载里的代表性一次运行。面板 a 的横轴是运行分钟，纵轴是达到延迟约束的轮次每秒，灰底表示前十五分钟的过载。默认 vLLM 线在过载阶段跌到接近零，进入较低到达率后也没有恢复。面板 b 同时画前缀命中比例，低至近零的命中与低有效吞吐出现在同一时段。面板 c 的横轴改成新会话到达时间，纵轴是首轮 TTFT 的对数时间。Basin 风格停放在突发生效后使新会话的等待上升到分钟量级，SALT 的蓝线在秒内到秒级波动。在蓝线下方标出首轮即拒的会话，图例报告约 17%。因此，蓝线所画已获得输出的新会话时延不能代替全部到达会话的成功率。正文主图另将拒绝放回分母，并用五种运行配置重复测。灰色无过载对照说明较低流量下的运行能力，此单次图形主要用于定位崩溃与排队发生在哪一层。把首 token 时限放宽数分钟，停放服务的累计用户可能超过早拒，这种业务取舍不由这张图的单个曲线决定。</p>
+<p>这里的崩溃指引擎长期无法把正常负载转化为达标轮次。它可以没有进程退出，也不一定表现为大量抢占。请求通过网关不等于拿到首 token，而拿到首 token 也不等于后续输出足够快。原文重建的系统中，大量抢占反而罕见，执行中的请求占去约 96%–98% 的 KV 池。对于运行状态判断，需要同时保留实际释放的会话槽与成功完成的轮次，避免把微小的执行进展当作已恢复。阈值固定时，较短响应可能有首 token 很快但后续低 token 速率的情况；如果只记录生成请求量，也会误判过载时的一组恶化为吞吐增长。</p>
+<h3 id="section-3">1.2 共享 KV 池里的放大效应</h3>
+<p>每轮请求带回已知的文本前缀。缓存正常时，引擎只为修改后的部分执行更多计算，完成后譬如 Agent 又发起一次工具调用。首 token 时延变长会拉长会话的总时长。要是缓存没落下，中途又有多个会话占用了空位，同一会话下一轮返回时，距离上次写入前缀更远，缓存命中机会更小。与此同时，首轮无缓存的新用户即使单个请求长度适中，也可能在热点时间成批竞争预填充，挤占足够的活跃缓存空间。应对会话级问题需要区分由多少会话占住资源、当前有几轮正在跑，和排队但还没承诺会话资源的是谁。</p>
+<figure><img alt="Figure 2：显存挤占和复用距离的双反馈回路" loading="lazy" src="../assets/images/salt-session-admission/2.jpg"/></figure>
+<p>Figure 2 的左回路 R1 描述显存竞争：同时执行的请求更多，前缀缓存剩余空间更小，返回轮未命中需要重算，两轮处理相互拖长，又留下更多并发执行请求。右回路 R2 描述等待：引擎队列增长后，已经知道会回来的一轮也得等待，前缀在两次使用间暴露给更久的逐出竞争，命中率下降，再降低服务能力。中间蓝框的窗口限制在开始执行的会话数，限制的是能够同时带来新轮的会话，而非图左边某个时刻的 HTTP 计数。图里的运行块与缓存块共享同一内存含义，不能把两类 token 各自除以各自独立的设备内存总量。因果图提供能观察的信号：把重复前缀重算的 token 增量、引擎内等待和靠前释放的槽并排，便能判断是运行中的 KV 挤走可复用缓存，还是网关先把用户排在了旧会话后面。若实际系统有多副本错误重路由或跨租户缓存命名污染，命中下降还有另外来源，图示没有覆盖这些分支。</p>
+<p>单纯限制正在运行的请求可以保护瞬时显存，但不能承诺已经开始对话中的请求随后都有合适的服务窗口。同样，按每一轮的预计 TTFT 截断，会把一个已经产生多个中间状态的 Agent 正在用的成果截断，从会话角度看它可能已耗费了可观的预填充、检索和工具成本。会话首轮决策也有相反风险：暂时拒掉本可稍等的新会话，可能牺牲可容忍时间较长用户的服务机会。作者的研究条件是互动负载，系统目标是让前台请求在数秒内开始，而非确保每个提交的离线任务最终都得到一轮执行。</p>
+<p>过载解除有三个不同时间。入口监控先看到高峰结束，网关和引擎各有自己的等待队列要处理，最后有效完成率与缓存命中才可能稳定。按入口过载结束记为恢复，会把后续积压掩盖；按默认引擎是否持续接受请求衡量稳定，会掩盖生存但低效的状态。窗口也不是立刻删除会话的开关，一旦对用户作出承诺，控制器缩小容量后通常仍需要等待存量自然释放。论文分别描述了排队的后果、如何决定容量、以及在受控实验上的用户时限，这些机制可以互相影响但有不同的观察量和验证方法。</p>
+<p>流量从峰值下降的瞬间，两种策略的差异对新旧用户并不对称。停放会保护过载时已经排队的用户最终启动，却让低峰刚来的用户继承前一时段的等待；早拒保护退潮后用户的进入机会，承担代价的是峰期遇到满窗的新会话。要是把两段用户合并成一次结果，先来的用户受服务比例可能更高，但后来用户的首轮体验更差。论文据此单列退潮后新到达成功率，专门追踪前一段输入如何影响后一段用户。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 只在首轮排他的队列模型</h3>
+<p>作者用固定窗口分析准入规则，设会话按泊松过程抵达，在过载期用较高到达率，过载结束下降到能承载的水平。每个接受的会话从准入到最后一轮结束持续占一个槽，寿命独立同分布，不随准入类别系统性变化。此处寿命包括轮间等待；固定窗口是为推导单独立的假设，部署控制器后续会改窗口。定理 3.1 将一个过载段之后的停放规模估计为：</p>
+<div class="math-display">$$
+\mathbb E[Q(T_p+\tau)] \ge
+(\lambda_{\mathrm{hi}}-W\mu)T_p
+-(W\mu-\lambda_{\mathrm{lo}})\tau-W(1+c^2).
+$$
+</div>
+<p><strong>符号解释。</strong> <span class="math-inline">$Q$</span> 是等待准入的会话数量，<span class="math-inline">$T_p$</span> 是过载时长，<span class="math-inline">$\tau$</span> 是退潮后经过的秒数。<span class="math-inline">$\lambda_{\mathrm{hi}}$</span> 和 <span class="math-inline">$\lambda_{\mathrm{lo}}$</span> 是两段到达率，<span class="math-inline">$W$</span> 是并发会话槽，<span class="math-inline">$\mu$</span> 是每槽平均释放速率，<span class="math-inline">$c^2$</span> 是寿命变异系数平方。第一项累计高峰超过处理能力的部分；第二项用退潮后释放能力与新流量的差扣减，末项是有限寿命扰动下的保守量。实测点上该保守量和积压本身同量级，作者用流体表达式（1）看排空时间：</p>
+<div class="math-display">$$
+t_d\approx\frac{q_0}{W\mu-\lambda_{\mathrm{lo}}}
+=\frac{q_0}{W\mu(1-\rho_W)}, \qquad
+\rho_W=\frac{\lambda_{\mathrm{lo}}}{W\mu}.
+$$
+</div>
+<p><strong>符号解释。</strong> <span class="math-inline">$q_0$</span> 是退潮时已经在网关停放的会话数，<span class="math-inline">$t_d$</span> 是估算的排空秒数，<span class="math-inline">$\rho_W$</span> 是退潮后到达率占会话释放能力的比例。分母趋零时，即使入口恢复平日水位，已有积压也会清得很慢。过载时立刻拒绝的分支没有这部分队列，其影响来自高峰结束仍活跃的至多 <span class="math-inline">$W$</span> 个旧会话，以及恢复期间正常流量。寿命极长的会话仍会占住窗口，退潮后无条件立即接纳任意新会话的保证无需从这个界推出。</p>
+<figure><img alt="Figure 3：固定三个槽的停放与首轮拒绝" loading="lazy" src="../assets/images/salt-session-admission/3.jpg"/></figure>
+<p>Figure 3 对同一组到达画上下两条时间线。上图的条纹段是已经向网关提交并等待的会话，实色条代表占住槽的活跃会话。过载段后仍有早先排着的任务陆续进入，所以蓝框后的新到达被挤到后面。下图把同一时刻无空位的首轮画成叉，先前已经接纳的会话继续运行，正式进入过载后阶段的第一个会话遇到空位即可进入。横轴是时间，宽度仅是机制示意，图中三个槽没有具体硬件或每秒容量含义。对实验读者，它界定了要固定的变量：同样的峰前状态、原始到达序列与窗口，才可把差别归因在超出的会话是等还是丢。直接拿不同窗口去比较，较大的首轮成功可能来自更多放行机会，也可能在稍后换来更严重的缓存重算。理论还给出在不预知寿命、决定发生于到达时、使用同一个固定槽上限时，遇到空槽即接受的策略可使累计录取数随机占优。业务若能准确预测请求成本或者允许跨节点批量重新分配，就改变了比较前提。</p>
+<h3 id="section-6">2.2 网关、生命表与会话窗口</h3>
+<figure><img alt="Figure 4：首轮门控与周期估计的数据流" loading="lazy" src="../assets/images/salt-session-admission/4.jpg"/></figure>
+<p>Figure 4 将 Gate 和 Window estimator 放在原有 vLLM 之前。新的会话通过首次请求交出会话 ID，Gate 读取活动槽与 <span class="math-inline">$W$</span>，有槽时转发并登记最新轮次，无槽时从箭头 ➌ 返回立即拒绝。图右边的后续轮绕过首次判断。估计器收集轮开始、回复结束和会话结束的事件，按轮次更新已有状态，读取引擎报告的 KV 池 <span class="math-inline">$M$</span>，再由蓝色箭头 ➎ 每秒刷新窗口。原型与负载生成器同进程运行，可从请求和流式响应获知答案已经输出的长度，用其与历史均长较大者估计当前轮应计多长。完成最后一轮的事件用于释放槽，若部署只依赖 idle timeout，同一真实负载上也会占用更多槽时。图底部分清当前请求的 KV 与前缀缓存块，网关的结果是接纳数量上限，并不对底层每个 block 执行额外锁定。紧急制动在主图外定义，也可暂停某些已接受会话的下一轮；实验里没有触发。由网关做接纳也无需变更目标模型权重，主要集成依赖一致的身份、状态和可用容量。</p>
+<h3 id="section-7">2.3 生命周期平均与统计裕量</h3>
+<p>作者先在平稳前提下把整段会话的占用积分除以寿命期望，对应等权的不是会话样本，而是每秒占槽的系统时间。冷启动后一批新会话集中在小上下文轮次，当前平均可能过低；反过来，生命表最早结束的样本往往短，年轻表也存在暂时的偏差。每个轮次存在的时间长短能改变其对容量的贡献，因此把每个会话的峰值或把所有轮的均值直接套给整个集群，会把空闲和在跑混在一起。</p>
+<div class="math-display">$$
+f_{\mathrm{life}}=
+\frac{\mathbb E[\int_0^S F(a)\,da]}{\mathbb E[S]}.
+$$
+</div>
+<p><strong>符号解释。</strong> <span class="math-inline">$S$</span> 为会话寿命，<span class="math-inline">$F(a)$</span> 为年龄 <span class="math-inline">$a$</span> 时该会话的应计 KV footprint，<span class="math-inline">$f_{\mathrm{life}}$</span> 为活跃槽的长期时间平均，单位为 KV token。分子是一个会话累计的 token·秒。一个长会话若一直留很大前缀，其贡献高于一次很短即结束的会话。</p>
+<div class="math-display">$$
+\widehat f_{\mathrm{life}}
+=\frac{\sum_k r_k d_k \bar\varphi_k}{\sum_k r_k d_k},
+\qquad r_0=1,\quad r_{k+1}=r_k(1-h_k).
+$$
+</div>
+<p><strong>符号解释。</strong> <span class="math-inline">$h_k$</span> 是会话到第 <span class="math-inline">$k$</span> 轮后终止的条件比例，<span class="math-inline">$r_k$</span> 是到达该轮的估计存活概率，<span class="math-inline">$d_k$</span> 为该轮平均驻留时间，<span class="math-inline">$\bar\varphi_k$</span> 是驻留期间分摊的 KV，乘积 <span class="math-inline">$r_kd_k$</span> 给一行权重。未充分观测的行向合并统计收缩，最大可观测轮之前和之后要区分真实数据与尾部外推；默认至少观测五个结束会话后才切入这张表。</p>
+<div class="math-display">$$
+N f_{\mathrm{life}}+z_{1-\varepsilon}\sigma\sqrt{N}\leq M.
+$$
+</div>
+<p><strong>符号解释。</strong> <span class="math-inline">$N$</span> 是试探接纳的并发槽数，<span class="math-inline">$M$</span> 是引擎 KV 池，<span class="math-inline">$\sigma$</span> 由生命期均值乘当前占用的变异系数近似，<span class="math-inline">$z_{1-\varepsilon}$</span> 是标准正态分位数。控制器取满足预算的最大整数 <span class="math-inline">$N$</span> 作为窗口。默认 <span class="math-inline">$\varepsilon=0.1$</span> 对应 <span class="math-inline">$z=1.28$</span>；若许多会话都等待同一工具或受到同一个外源事件影响，独立性弱，根号尺度可能低估联合峰值。作者给出基于有界 footprint 的 Bernstein 替代，但评测主结果走的是默认高斯近似。</p>
+<h3 id="section-8">2.4 空闲折算与紧急制动</h3>
+<div class="math-display">$$
+P_H(g)=\Pr(Z\leq g+H\mid Z&gt;g),\qquad
+\mathbb E\!\left[\int_0^Z P_H(g)\,dg\right]=\mathbb E[\min(Z,H)].
+$$
+</div>
+<p><strong>符号解释。</strong> <span class="math-inline">$g$</span> 是当前段的空闲年龄，<span class="math-inline">$Z$</span> 是两轮间隔，<span class="math-inline">$H$</span> 是保护的近端返回视界。<span class="math-inline">$P_H(g)$</span> 估算从现在起这段时间内真正会回来的概率。原型用 Kaplan–Meier 方法估计间隔分布，空闲期间以此折算扣除的 KV，计算持续积分时得到与 <span class="math-inline">$H$</span> 超时缓存相同的平均驻留。LRU 下最久仍在缓存的年龄 <span class="math-inline">$T_C$</span> 能把预算与命中连接起来。在回轮时虚拟 TTL 占用以至多 <span class="math-inline">$\varepsilon$</span> 的概率超池并且相关假设满足时，回轮命中率至少为 <span class="math-inline">$F_Z(H)-\varepsilon$</span>，其中 <span class="math-inline">$F_Z(H)$</span> 是间隔不超过 <span class="math-inline">$H$</span> 的概率。虚拟占用还包括刚结束会话的近期缓存，原型未实际收费，作者观察这部分约占池的 5%，所以名义超限目标与真实概率仍要实测。</p>
+<figure><img alt="Table 2：试验前冻结的门控和估计常量" loading="lazy" src="../assets/images/salt-session-admission/5.jpg"/></figure>
+<p>Table 2 的第一列是符号或触发器，第二列写它作用在哪个模块，第三列给设置值。空闲视界为 15 秒，窗口周期为 1 秒，token 增量与占用离散程度按 30 秒平滑。生命表开启要求 5 个结束样本，回访折算在看到 40 次回访后启用，否则将该段按全额占用。最下行的 0.5 与 8 对应 10 秒命中率下界和等待首 token 的请求数门槛，两条件同时满足，制动缩小接纳窗口 30 秒并在轮间暂停已有会话。因此部署不能把准入承诺理解为所有后续轮完全无等待，表里也没有提供抢占已开始生成请求的动作。论文称不需要逐负载调窗，这些常量是在首次 GPU 实验之前用 Synth 仿真冻结的，仍然包含选定的参数。作者测得约四十活跃会话的每秒更新执行约 60 微秒，网关原型处于负载生成器进程，数字不含生产环境里另建服务、跨进程状态或路径转发的代价。冷启动期间的保守折算应与最终稳定窗口分开看，当前样本数支持度较低时可能暂时降低可接纳负载。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 负载、基线与硬件</h3>
+<figure><img alt="Table 3：GPU 主实验的五种负载和随机种子" loading="lazy" src="../assets/images/salt-session-admission/7.jpg"/></figure>
+<p>Table 3 按行给负载、模型与卡、KV pool token 数、会话每秒到达率以及种子。首行在 A800 上运行 Llama 8B，池为 461,792 token，过载／过载后会话到达率为每秒 0.16／0.06，8 个种子。第二行同时拉长输入与上下文上限，保留同一硬件和池，但使用 0.09／0.03 的到达率，6 个种子。第三行换 Qwen 14B 并把池降至 238,336 token；第四行在 Llama 8B 中重放 Copilot，会话输入先缩为原来的四分之一，三组主配对外另用括号种子测两个窗口；第五行是 PCIe 联接四张 A100 上的 Llama 70B，池 497,072 token，三种子。相同到达列的单位是会话，不是请求或 token，不同模型的基线只在该行内部成对比较，不能横向把两个数字换成吞吐扩容比例。Copilot 原始会话提示长度中位数约 56K token，重放保留输出长和轮间隔，且生成上下文单调递增、无跨会话前缀复用。它是真实轨迹派生的载荷，与直接复现真实集群仍隔着若干处理条件。对于三个种子的设置，个别会话偏长会使平均和区间变动较大。实验比较机器规模时应保留每一行的释放能力和对应的无过载基线。</p>
+<p>每次主实验从空系统出发，高到达率十五分钟，之后持续三十分钟低到达率。低速率在至少十个各设置的仿真种子下单独可维持，默认引擎另跑六次无过载 GPU 对照，均未崩溃。种子 2、4、6 是在首轮 GPU 实验前根据模拟器预测默认引擎会崩溃选出的，覆盖全部基线。谈默认系统崩溃的覆盖时应连同额外既未如此筛选的八个新种子报道。合成负载每个会话最初上下文中位数约 4,096 token，平均约十轮，包含工具与用户等待。轨迹载荷则取一天的 10,459 个会话，平均 27 次调用，调用数中位数 14，平均历时 52 分钟、中位数 6.5 分钟；少量很长的会话直接影响按寿命预留的估计。</p>
+<p>作者在同一个未改引擎前自行实现对照：默认全放行，另有加 CPU KV tier、单纯限活跃请求数、按预测 TTFT 拒轮、四轮等待的队列 cap、CONCUR 式 AIMD 窗口加停放、Basin 式依据峰值上下文的动态预算停放。Mooncake 风格仅复现 TTFT 侧测试，未做分离解码的后续检查。Basin 门控获得准确峰值，仍没有原方案的解码借内存和引擎队列优先级。作者在合成负载仿真中搜索 236 组阈值产生调优窗口，同一套阈值可以接不同的超量处理，这才是拆出排队效果的对照；其他形态同样是窗口改动，不宜用一个胜负代替模块消融。</p>
+<h3 id="section-11">3.2 吞吐、崩溃与拒绝的分母</h3>
+<figure><img alt="Figure 5：崩溃计数、达标轮次吞吐和会话首轮分布" loading="lazy" src="../assets/images/salt-session-admission/6.jpg"/></figure>
+<p>Figure 5 (a) 纵轴为过载后合格轮次每秒，五组运行上方标崩溃数，vLLM 默认在配对的 23 次中有 22 次，SALT 为零。这里崩溃要求运行最后十分钟仍卡在低效态，所以一条 trace 可以在过载刚结束后早些时候仍有较高 goodput，后来才崩。SALT 相比默认为过载后 6.7 倍、整段 2.7 倍；仅在默认自行恢复的一个配对运行中，两者 goodput 在 3.6% 以内。任一使用会话窗口的控制器在这组运行都无崩溃，体现其保护共同作用。面板 (b) 横轴同为过载后合格轮次，Synth 上 SALT 比 predicted-TTFT rejection 高 33%、整段高 42%，比 queue cap 在 Synth 高 26%、双倍上下文高 19%。面板 (c) 将所有到达会话分为三秒内首轮启动、稍晚启动、中途拒轮、拒绝或离开。面板 (d) 只看三秒内启动率，对 Basin 风格停放在 Synth、双倍上下文与轨迹分别是 2.5、2.1、1.3 倍。归纳这些轴时需区分“每秒完成了多少轮”与“已经开始一个可能有几十轮的会话”，各图的指标无法彼此代替。把默认接近零的崩溃态放进倍率分母，自然会放大相对值，因此平稳状态的单位硬件吞吐需要另一组指标来验证。</p>
+<p>单轮 goodput 要同时满足 TTFT 不超过三秒和输出每 token 的时间不超过 100 毫秒，被拒也计为失败。会话启动则只看第一轮的 TTFT，全部到达的会话进入分母。过载后成功率还另有口径：高峰结束后 20 分钟内到达，首轮在十秒内启动且各轮未被拒。作者在运行前选定过载后 goodput、至少一轮被拒会话比例和首轮 TTFT，多种二次衍生视图来自观察数据之后，阅读应该保留它们各自的证据级别。按预测拒绝在合成实验中虽也避免长期崩溃，却有 46% 的会话被拒掉至少一轮，其中约一半发生在会话启动后。单纯加 56 GiB host KV、限制 32 个执行请求、先以低速率预热十五分钟也未避免相应三个合成实验崩溃。持续把新的首轮请求放进队列并不能从这些对照中推出已经给已承诺会话提供了足够服务。</p>
+<h3 id="section-12">3.3 首轮时限与过载后的队列</h3>
+<figure><img alt="Figure 6：所有会话的首 token 累计启动分布" loading="lazy" src="../assets/images/salt-session-admission/8.jpg"/></figure>
+<p>Figure 6 横轴是第一轮 TTFT 的对数时间，从百毫秒一直到分钟，纵轴是全部到达会话中已启动的比例。红色或橙色的停放曲线开始时上升很慢，三秒垂线附近约 24%–33%，到后续数分钟逐渐追上。蓝线在三秒处约 82%，因为始终有约 17% 首轮拒绝，长时间后也在 0.83 附近渐平。题注写 82% 代表三秒达标的那个切点，图内 0.83 接近最终被接受比例。两数差异和四舍五入使得不能用 82% 精确推出拒绝为 18%。合成场景中停放策略的首轮中位等待约三分钟，约 6.5–7.6 分钟后累计启动数才高于 SALT。若产品对迟到的结果仍有较高价值，累计面积与业务完成曲线可以偏向停放；对严格交互前台，应该按真实 deadline 与拒绝回落来取舍。Basin 风格实现中达到十五分钟才丢弃的条件实际没触发，这组长尾是尚在等且后来获得服务的人，不能按拒绝统计时被误当成即时成功。累计曲线还让读者看见在更短的首轮预算下，两种网关策略的排序是否改变。</p>
+<figure><img alt="Figure 7：网关待启动积压和 SALT 活动槽随时间变化" loading="lazy" src="../assets/images/salt-session-admission/9.jpg"/></figure>
+<p>Figure 7 画合成一次示例的前十五分钟过载与随后三十分钟。左图纵轴是 parked sessions，橙线在过载末已有数十个待启动会话，直到明显晚于退潮才消退。源文统计九个停放运行的退潮时队列 35–67 个，花 18 到超过 30 分钟排空。右图纵轴是活动会话和上限窗口，黑短线标拒绝事件；活动曲线跌到窗口下面后，有空位的新会话能立即启动。这里拒绝不是把已接受会话移出池，因而能把剩余轮次与新会话的风险分开量化。该代表性过程在过载结束大致三分钟内停止拒绝，其他实验分布存在不同峰后持续时间。对照图不能把左右两根线相减成挽回的会话数，因为左侧统计的是等待，右侧画活动与窗口。这种区分对应实践中两类告警：还没向客户端承诺的排队数 与 承诺后尚不能释放的会话数。合成实验过载后十秒成功率在 SALT 为 0.96，停放为 0–0.04；停放还可在恢复期执行许多积压中的轮次，在 Synth 的过载后 goodput 反而高约 9%–16%。两组结论可以同存，原因是恢复期“完成多少轮”和“给退潮后新来的人多快开始”问的是不同群体。</p>
+<figure><img alt="Figure 8：恢复流量、过载时长和新会话恢复成功率" loading="lazy" src="../assets/images/salt-session-admission/10.jpg"/></figure>
+<p>Figure 8 的左图固定 32 槽、十五分钟过载，用五种子观察过载后负载比例 <span class="math-inline">$\rho_W$</span> 和积压排空分钟数。浅色散点是运行值、橙色菱形是均值、三角是观察期内未排空，虚线以式（1）和拟合出的每秒 0.088 释放能力画出。在 <span class="math-inline">$\rho_W\leq 0.8$</span> 的范围，均值排空误差约 1%–8%，接近或超过容量时难以排清，不能把观察窗结尾的三角当作准确排空时间。右图变动的是过载时长，在八个合成种子模拟里，过载从 5 分钟拉长到 30 分钟后，停放策略退潮后成功率由 1.00 降至 0.01，早拒保持 0.95–1.00，但过载越久会牺牲更多入场会话，最高约 24% 拒绝。这张图说明从调用者角度不能仅按“比峰期少多少入流”预测恢复。分别扫恢复流量和峰期长度，可以检查式（1）里的净释放与初始积压，而不是让两项在实验中同时变动。作者对等待上限另做施加短等待的试验，几秒的等待接近早拒，分钟级容忍以允许更多旧会话留在队列换取表面更少拒绝。重新提交与放弃的交互还取决于真实 SDK 的重试配置，图中仿真没有覆盖全部客户端行为。</p>
+<h3 id="section-13">3.4 缓存与窗口的机制干预</h3>
+<figure><img alt="Figure 10：空闲间隙、缓存命中率和特征时间" loading="lazy" src="../assets/images/salt-session-admission/11.jpg"/></figure>
+<p>Figure 10 (a) 横轴为返回前的空闲秒数，纵轴为条件前缀命中率。三条曲线分别来自即时均值窗口、经过仿真的调优窗口和 SALT。垂直标出 15 秒视界，SALT 在实际图上对更长的等待也有命中，不能将这个延伸读成固定缓存保留的强承诺。面板 (b) 改画最后十分钟过载中 <span class="math-inline">$T_C&lt;H$</span> 的时间比例，每个点代表一次运行，实点和空心点区分 Synth 与双倍上下文。SALT 的点在零附近；调优窗口有两个合成种子在约 20%–22% 的时间内低于目标。作者从 turn log 重建 TTL 占用与 <span class="math-inline">$T_C$</span>，报告超池在 SALT 的任意 GPU 过载期至多占 1%，用重建时间预测某个返回轮是否命中，跨控制器与两负载为 96%–100%。这是一组日志重建的旁证而非代理真实引擎的独立干预。集群若采用多副本重路由、不同页面持有策略或给其他服务共享显存，需要重新定义同一前缀的可复用事件。这里只验证保护时间不要过短的机制，与 15 秒 TTL 硬逐出有所区别。实际命中也需结合每轮可复用前缀长度。</p>
+<figure><img alt="Figure 11：即时 footprint 和生命表窗口的冷启动偏差" loading="lazy" src="../assets/images/salt-session-admission/12.jpg"/></figure>
+<p>Figure 11 (a) 的纵轴单位是每会话千 token，横轴为全运行分钟。图早段的年轻生命表可能高估稳定长期 footprint，蓝线与即时均值线有明显分离；后者在会话刚开始时低估后续增长。右图把这项误差转化到窗口大小，使用当前均值且没有 margin 的控制器在过载前段的并发上限约为 SALT 两倍，稍后重算与队列压力变重，再调整并不能即刻收回已经接受的存量会话。这个例子只来自一条 Synth/A800 运行，故“约两倍”刻画机制，尚缺其他模型尺寸的直接证据。正文记录不加 margin 的当前均值窗口过载后 goodput 比 SALT 低约 10%，加上 SALT margin 仍低约 6%，后者在对应仿真差异只有 1%。这说明可以出现容量轴看似宽裕却在输出轴变慢，也提示仿真还不能替代准确的负载形态。对于新负载，先对照还活跃的会话年龄分布和已完成会话的寿命分布，可以避免误判过早或过长地预留容量。窗口收紧时应记录仍占用的旧槽，否则容量图容易被解读成即时释放。</p>
+<figure><img alt="Table 4：保持会话准入规则后的窗口组件消融" loading="lazy" src="../assets/images/salt-session-admission/13.jpg"/></figure>
+<p>Table 4 在仿真里以保留所有组件的运行作为参照。Synth 和双倍上下文的整方案过载后轮次每秒分别为 0.620、0.282，下面的百分比按各自列的数相对计算。移除空闲权重，让所有空闲上下文都按全额收费，两列分别下降 6% 与 10%。去高斯 margin 在 Synth 微升 1%，在上下文翻倍下降 7%，双倍上下文的无裕量组还发生两次缓存抖动，完整组无该事件。立即启用生命表一行分别是 +1%、0%，意味着等待少量结束样本主要为估计早期噪声提供边界。当前平均加 margin 一行在两个负载分别约 −1% 和 −15%，较重上下文对预测未来 footprint 的需求更强。作者另扰动 <span class="math-inline">$\varepsilon$</span>、<span class="math-inline">$H$</span>、<span class="math-inline">$n_0$</span> 或制动队列门槛，单次最大幅度在 Synth 为 1.5%、在双倍上下文为 7.3%。表内都是相对于原方案的吞吐效果，无崩溃不等于没有缓存抖动；这些结果也没有给每个消融组合一个独立的生产时延分布。评估自己的业务时，最好把不同的上下文增幅、新会话生命周期长度、GPU 池大小和中间过程的命中变化一起记录。</p>
+<h3 id="section-14">3.5 泛化对照和模拟校准</h3>
+<p>在原型使用完全相同常量、调优窗口沿用 Synth 阈值的条件下，两者过载后 Synth goodput 接近，差异 +0.3% 的配对区间约 −2.7% 至 +3.3%。过载期间 SALT 高约 7.7%，区间 +0.8% 至 +14.7%。双倍上下文的过载后收益为 +10%，区间 +3% 至 +17%，六个种子方向一致。Qwen 14B 达标值为 0.285 与 0.281 轮次每秒。四卡 70B 的过载后点估计 +53%，区间 −39% 至 +146%，说明三种子的方向描述与区间支持须分开报告；过载期间报告 +83%，区间 +33% 至 +133%。</p>
+<p>真实轨迹派生负载在 45 分钟窗口内有约四分之一的会话寿命更长，SALT 为其后续占用留出了容量，但评测在其实现潜在收益前就结束。它的过载后 goodput 在两组三种子上分别比调优窗口低 16%、35%，两种窗口均未崩溃。作者还用模拟器为 GPU 运行注册了崩溃或恢复和吞吐预测，最终校准下 100 个注册结果分类均命中，32 次 SALT 运行过载后 goodput 的平均绝对误差为 0.023 轮次每秒。最早十次 GPU 运行先于注册，统一将迭代时间乘 1.2 的校准看过首批 GPU 结果。可用于此硬件上的机制测试、设计试验和控制器比较，但公开结果中的注册准确率仍有校准时间边界，不能套为对任意引擎版本或在线流量预测的保证。</p>
+<h2 id="section-15">4. 总结</h2>
+<h3 id="section-16">4.1 会话是否接纳和引擎有没有恢复要分别测</h3>
+<p>SALT 的主体由首次请求门控和动态窗口组成。前者将超载请求的后续处理从网关等待变成当场拒绝，后者将引擎成本从当前请求规模扩展到活跃会话生命周期，二者能分别通过固定窗口的准入对照和固定首轮规则的窗口消融验证。应用侧已有多轮排队或缓存日志时，可以把入口请求、已接纳会话、工具等待中的空闲会话及完整成功返回，用稳定会话标识串成同一时间线。过载后出现重算时，先对照运行 KV、重算 token 与 prefix reuse 指标；若输入重回正常且引擎命中健康，但首轮等待仍长，应另看等待释放的旧会话数。论文数据表明两种症状都能压低交互质量，且它们可能需要不同的回流与重试规则。</p>
+<h3 id="section-17">4.2 局限与后续跟进</h3>
+<ul>
+<li><strong>工作负载和硬件。</strong> 两个节点配置，短时过载与单个合成器是方法构成的重要边界。真实轨迹的输入缩为四分之一，轮间隔与输出保留，跨会话共享和编辑没有回放；按更长时间统计，缓存预留和实际成功任务的权衡可能与 45 分钟不同。</li>
+<li><strong>统计与复现。</strong> 三个主种子是由仿真预见默认失败后选择，额外种子有核对，但小样本机器配置的置信区间仍很宽。不同基线多为自主移植，正式环境的原生 CONCUR、Basin、Mooncake 可能有其他优化。仓库仅有项目介绍，复跑尚无代码。</li>
+<li><strong>网关的状态。</strong> 会话 ID、结束信号和缓存亲和性需要客户端或路由层维护。多个实例对同一会话看到不同状态，或网关在滚动重启后丢失槽状态，都可能使队列指标与实际接纳预算失配。依靠 idle timeout 会延迟归还本可释放的槽。</li>
+<li><strong>窗口风险。</strong> 高斯裕量按会话 footprint 近似独立，实际多租户工具可能在某时同时返回，产生相关峰值。已有会话遇到紧急制动还是可能被延迟；相关路径未在 GPU 主实验触发，不能用 23 次无崩溃替代制动正确性。</li>
+<li><strong>跟进一。</strong> 在现有负载回放中保留原轮长、工具间隔和完整结束状态，固定模型与硬件，分别比较早拒、同窗口短时等待与动态窗口，每轮超时和首次拒绝按相同会话聚类。这样可以识别恢复受制于旧会话释放还是引擎预填充。</li>
+<li><strong>跟进二。</strong> 延长到覆盖高分位会话寿命的运行期，保留未完成与强制终止的分母，对长短会话分层，再看单位 GPU 资源可服务的完整任务数。短窗中被保留但尚未执行的长会话带来的机会成本，应与其后续产出同算。</li>
+<li><strong>跟进三。</strong> 引入不同客户端 retry backoff 与跨副本 sticky route，观察等待被挪到客户端后是否反复占领入口、回到异机的会话是否重复预填充，再参考原文的条件估计、归一化容量和紧急制动信号微调部署常量。</li>
+</ul></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

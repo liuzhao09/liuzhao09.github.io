@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>PAT：在语义分词阶段缓解生成式推荐的流行度偏差 | liuzhao09</title>
+<meta content="将热门度约束加在训练 tokenizer 的位置，比较两个骨干的相关性和曝光分布。" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / pat-popularity-aware-tokenization</p><h1 class="paper-title">PAT：在语义分词阶段缓解生成式推荐的流行度偏差</h1><p class="paper-dek">将热门度约束加在训练 tokenizer 的位置，比较两个骨干的相关性和曝光分布。</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">生成式推荐</span><span class="tag">语义 ID</span><span class="tag">曝光偏差</span><span class="tag">2026-12-09</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>浙江大学</dd></div><div><dt>记录日期</dt><dd>2026-12-09</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 共享前缀如何汇聚物品热度</a>
+<a class="toc-l2" href="#section-3">1.2 首级集中与跨折物品映射</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 残差量化与按互动加权的熵目标</a>
+<a class="toc-l2" href="#section-6">2.2 EMA 跟踪实际硬分配热度</a>
+<a class="toc-l2" href="#section-7">2.3 局部软分配与停止梯度代价</a>
+<a class="toc-l2" href="#section-8">2.4 联合量化训练与下游重编码</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 数据、骨干与对照</a>
+<a class="toc-l2" href="#section-11">3.2 全表主结果与准确率边界</a>
+<a class="toc-l2" href="#section-12">3.3 公平性前沿与目标路径</a>
+<a class="toc-l2" href="#section-13">3.4 超参数与上游耗时</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 什么时候值得改 tokenizer</a>
+<a class="toc-l2" href="#section-16">4.2 局限与跟进</a></nav><article class="article markdown-body"><h1>PAT：在语义分词阶段缓解生成式推荐的流行度偏差</h1>
+<p>浙江大学的 Yue Pan、Weiqin Yang、Bohao Wang、Xinyu Wang、Jing Cao 与 Jiawei Chen 研究生成式推荐中商品、语义 token 和解码路径之间的流行度传递。本文是 arXiv 预印本，首版于北京时间 2026 年 12 月 5 日提交，列入美东时间 12 月 8 日新公告。原文为 <a href="https://arxiv.org/abs/2612.08742">arXiv:2612.08742</a>。截至北京时间 12 月 9 日，论文首页和摘要页均无可核验的独立作者代码或项目入口。</p>
+<p><strong style="color:#c2410c">常规语义量化按内容相似度编码，热门物品的训练互动却会集中到少数共享语义 token。自回归生成再放大这些分支的优势，使一部分相关长尾物品在前缀搜索中就失去曝光机会。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 共享前缀如何汇聚物品热度</h3>
+<p>序列推荐给定一个用户按时间排列的历史，预测其下一次互动对象。传统商品 ID 可以分别打分，一个商品的分数改动直观地落在该商品上。TIGER 一类生成式推荐先把商品描述映射成几枚离散语义 token，再把历史与目标都改写成这些序列。解码器在每次生成时为当前前缀扩展下一枚 token，有限宽度的 beam 搜索保留得分较高的有效路径，最终由目录映射找回商品。路径中不同层的码字能让相似商品共享训练证据。共享的代价是，热门商品的许多互动虽然指向少数商品，但这些事件会在共同前缀被一起看到。量化最小化内容重构误差时，每个目录条目的向量可以影响码本。生成器使用按用户行为展开的样本时，热门商品会反复贡献各级真实 token。两阶段面对的输入分布因此发生转变。</p>
+<figure><img alt="Figure 1：标准量化与 PAT 下的流行度传播示意" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/1.jpg"/></figure>
+<p>Figure 1 上半部用三条一级分支表示普通语义分词与 PAT 下的训练互动聚集。左树一级节点的计数分别为 30、170 和 800，二级的 250 和 550 都归在最深的同一个一级分支。右树改成 260、330 和 410，最大一级质量有所降低，同时仍然保留不同语义路径。下半部把同一条包含头部、长尾商品的历史交给生成器。左边输出示意保留两条相同一级分支的头部路径，右边示意保留一条头部路径和另一条长尾路径。数字和预测均是画法举例，不能读成固定树上通过重新排序得到的模型输出。其用途是说明候选进入束内之前就可能受到一级聚集影响。即使重排器愿意给长尾提分，一条已经被截断的正确路径也无法参加重排。右边的路径示意仍然保留头部物品，改动希望扩大解码器有机会竞争的相关候选，并且在训练中减少头部互动对共享码字的集中。</p>
+<p>单看目录有几个码字被用过，无法判断这种偏差有多严重。设某个一级 token 含三个商品，另一枚含一百个商品。第一组只要含一个高频商品，其训练互动质量就可能比第二组更高。目录均匀抽样得到的是码字容纳多少商品。历史互动加权得到的是生成器优化时在多大比例的样本里见到某枚码字。硬编码沿多个层级重复，每个商品每次出现都会给整个 SID 贡献训练目标。在给定先前 token 的条件下，后级预测仍然可以分开细粒度商品，但它只有在正确的上级前缀留在 beam 中时才会影响检索。因而应把「前缀在何层被剪」与「完整路径进入 top-K 却被打分排出」分开。前者有机会通过变更目录分词减轻，后者还取决于主模型和候选竞争。</p>
+<p>这个现象也让下游去偏的单位变得重要。直接减少某个热门物品样本的权重，会减少它那条序列上每枚码字的梯度，其中某些码字同样被长尾对象使用。按 token 频率重加权可以缓解整体梯度偏斜，但训练继续使用那个已经定型的 token 到物品映射。文章提出把按互动频数估计的 token 热度写入 tokenizer 的算法目标，用局部语义近邻约束哪些编码可以被重新分配，再训练正常的下游生成器。它从编码一端介入，仍需要从真实生成结果判断偏差减轻了多少。尤其要区分训练频数高度集中和实际曝光进一步偏离这两个步骤：如果只观测到生成端结果，难以决定要重训码本还是调整下游概率。</p>
+<h3 id="section-3">1.2 首级集中与跨折物品映射</h3>
+<figure><img alt="Figure 2：头部物品、首级码字与长尾曝光的分布" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/2.jpg"/></figure>
+<p>Figure 2 左面板以 Sports 的商品热度五等分作分组，纵轴分别计算训练中物品互动占比或推理时输出物品占比。最热一组占训练互动的 51.6%，SASRec 预测中占 63.5%，TIGER 达到 94.6%，PAT 版降到 87.7%。中间按一级 token 的训练热度分组，在裸骨干中最热五分之一占训练 token 出现的 93.5%，推理时占 97.7%，二者相差约 4.2 个百分点。PAT 柱在 58.1%，比裸骨干同一组别口径低约 39.6 个百分点。需要区分每套编码按相应热度序列形成的组与固定的一组具体 token，重训量化器后 token 编号的含义可以改变。右面板比较传统和生成式参考在 Toys、Sports 与 Electronic 的长尾物品曝光比例。这里的纵轴是 top-K 输出条目的分布，在头部过于集中的模型里，一部分长尾目标本来有机会命中却可能没有进入候选。另一方面，PAT 在 Sports 上依然给最热一组近九成曝光，token 边际分布大幅变平也并未等比转成物品曝光。</p>
+<p>如果直接拿一个商品对应的码字热度作横轴，一个商品的热度已经进入该码字的计数。即使同码的其他商品都没有互动，也会产生头部商品附近 token 很热的机械关系。作者按目录物品做五折，对当前折的物品只用其他四折重算每一级 token 热度，按折外统计给 token 分组。计算分组映射时每件物品贡献相同的票数，然后把各级分配合并，比较条件分组比例与全目录分组比例。这项设计把商品自身造成的计数影响剔除，再看一个热门商品是否经常被量化到其他高热度商品也聚集的码字。</p>
+<figure><img alt="Figure 3：五折排除自身频数后的物品与 token 热度组关系" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/3.jpg"/></figure>
+<p>Figure 3 的行从头部物品组 I1 到尾部 I5，列从最高热度 token 组 T1 到最低热度 T5。蓝色正值表示该行物品分到这一列的概率高于该列总体概率，红色负值表示低于总体，单位均是百分点。Toys、Sports、Electronic 的左上角分别为 +2.4、+1.9、+2.9，右下角分别为 +1.2、+1.8、+1.2，对角两端在三组目录方向相同。Sports 头部物品被映射到最冷 token 组的比例相对总体低 1.3 个百分点，尾部物品被映射到最热组则低 1.6 个百分点。几个百分点的关联可以与强烈的事件集中并存，因为统计单位是物品分配，而 Figure 2 中间用训练 token 出现次数作分母。它揭示了目录编码本身的同向聚集，仍有内容类别、供给与历史分发共同造成的相似性。五折消除的是同一条物品计数进入自己所在码字的算术关联，图中证据不足以把这种关系解释为某个流行度变量的完整因果效应。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 残差量化与按互动加权的熵目标</h3>
+<p>PAT 保留多级残差量化。先用编码器把商品内容向量映射到隐向量，再从第一层码本选与其最接近的中心。减去中心得到的残差交给第二层，因此后级量化针对尚未编码的部分。这个递推在论文式（2.2）写为：</p>
+<div class="math-display">$$
+s_{i,l}=\arg\min_{1\le k\le M}\big\|\mathbf r_i^{(l-1)}-\mathbf c_k^{(l)}\big\|_2^2,\qquad
+\mathbf r_i^{(l)}=\mathbf r_i^{(l-1)}-\mathbf c_{s_{i,l}}^{(l)},\qquad \mathbf r_i^{(0)}=f_\phi(\mathbf x_i).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$i$</span> 为商品，<span class="math-inline">$l$</span> 为残差量化层，<span class="math-inline">$M$</span> 为每层码本规模，<span class="math-inline">$\mathbf c_k^{(l)}$</span> 是该层第 <span class="math-inline">$k$</span> 个中心，<span class="math-inline">$\mathbf x_i$</span> 是输入内容嵌入，<span class="math-inline">$f_\phi$</span> 是编码器。<span class="math-inline">$s_{i,l}$</span> 是整数码字索引，<span class="math-inline">$\mathbf r_i^{(l)}$</span> 是扣除当前中心后的残差。各层选中的中心相加得到量化向量 <span class="math-inline">$\widehat{\mathbf z}_i$</span>，再由解码器 <span class="math-inline">$g_\psi$</span> 重构内容特征。这样的结构使根码字决定粗前缀，也决定下一级残差方向。改动第一级就可能同时改变第二级以后的候选与该商品在目录树里的位置。</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathcal L_{\rm RQ}
+&amp;=\sum_{l=1}^{L}\left(
+ \big\|\operatorname{sg}[\mathbf r_i^{(l-1)}]-\mathbf c_{s_{i,l}}^{(l)}\big\|_2^2
+ +\beta\big\|\mathbf r_i^{(l-1)}-\operatorname{sg}[\mathbf c_{s_{i,l}}^{(l)}]\big\|_2^2
+ \right),\\
+\mathcal L_{\rm RQ\text{-}VAE}
+&amp;=\big\|\mathbf x_i-g_\psi(\widehat{\mathbf z}_i)\big\|_2^2+\mathcal L_{\rm RQ}.
+\end{aligned}
+$$
+</div>
+<p>符号解释：式（2.3–2.4）第一项让中心朝已分配的残差移动，第二项给编码端承诺损失，由 <span class="math-inline">$\beta$</span> 调节。<span class="math-inline">$\operatorname{sg}$</span> 表示停止梯度，<span class="math-inline">$L$</span> 表示层数。重构路径使用直通估计传递梯度。重构和残差承诺给低热度软候选施加语义约束，避免正则只靠移动高频商品就打破内容聚类。LETTER 还有协同对齐与码本多样化目标，联合学习时这些仍在基础损失里。PAT 为中心增加额外的使用负载信息，和已有的距离信息共同决定编码。</p>
+<div class="math-display">$$
+\operatorname{pop}_{l,k}=\sum_{i\in\mathcal I}\operatorname{pop}_i\,\mathbf 1[s_{i,l}=k],\qquad
+p_{l,k}=\frac{\operatorname{pop}_{l,k}}{\sum_{j=1}^{M}\operatorname{pop}_{l,j}},\qquad
+\mathcal L_{\rm pop}=\frac1L\sum_{l=1}^{L}\sum_{k=1}^{M}p_{l,k}\log\frac{p_{l,k}}{1/M}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal I$</span> 是训练可用目录，式（3.1）的 <span class="math-inline">$\operatorname{pop}_i$</span> 是对应商品的训练互动量。文章在式（4.1）里以均值归一独立物品权重，因此分母可以写成目录规模。<span class="math-inline">$p_{l,k}$</span> 是该层中心承载的训练热度比例，<span class="math-inline">$\mathcal L_{\rm pop}$</span> 将各级分布与离散均匀分布的 KL 取平均。其下限在每一层的加权分布完全均匀时达到，因为相对于均匀分布的 KL 等于 <span class="math-inline">$\log M$</span> 减去熵。中心之间拥有相近商品数只是潜在手段，目标直接关心中心承担的训练事件质量。用硬分配统计全目录，既要随不断变化的模型重复遍历物品，又几乎处处无法对分配指示求梯度。PAT 把过去实际分配的统计和当前可导的移动方向分成两个输入。</p>
+<h3 id="section-6">2.2 EMA 跟踪实际硬分配热度</h3>
+<div class="math-display">$$
+\widehat E^{(B_t)}_{l,k}=\frac1{|B_t|}\sum_{i\in B_t}\operatorname{pop}_i\,\mathbf 1[s_{i,l}=k],\qquad
+E_{l,k}^{(t+1)}=\rho_t E_{l,k}^{(t)}+(1-\rho_t)\widehat E^{(B_t)}_{l,k},\qquad
+\rho_t=2^{-|B_t|/|\mathcal I|}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$B_t$</span> 是当前商品 mini-batch，<span class="math-inline">$\widehat E^{(B_t)}_{l,k}$</span> 是批内硬分配承载的平均热度，<span class="math-inline">$E_{l,k}^{(t)}$</span> 为第 <span class="math-inline">$l$</span> 层对第 <span class="math-inline">$k$</span> 枚码字跟踪的历史估计。初值均为 <span class="math-inline">$1/M$</span>，以后用批估计以指数方式更新。当累计看过相当于一个目录规模的训练条目时，以该公式连续相乘，旧估计权重减半。使用正则时每层单独做 <span class="math-inline">$\ell_1$</span> 归一，因为批次里的归一物品热度未必恰好均值为一。该统计仍按硬码刷新，和离线最终拿最近中心实际编码的口径相符。直接用批内软分配求热度会同时依赖一个批次碰到哪些头部商品以及软概率有多尖，这两种波动会被共同误读成全目录拥挤程度。</p>
+<div class="math-display">$$
+\lim_{t\to\infty}\mathbb E[E_{l,k}^{(t)}]=p_{l,k},\qquad
+\lim_{t\to\infty}\operatorname{Var}(E_{l,k}^{(t)})=\frac{1-\rho}{1+\rho}\frac{v_{l,k}}{b}.
+$$
+</div>
+<p>符号解释：式（A.1）中的 <span class="math-inline">$b$</span> 是固定批大小，<span class="math-inline">$\rho$</span> 是固定 EMA 系数，<span class="math-inline">$v_{l,k}$</span> 是在目录内均匀选一件商品时，对该码字的加权指示量方差。附录使用固定编码、独立且有放回的批次，得到未归一统计的期望和方差极限。由于系数小于一，平滑会降低批估计方差。论文讨论归一读出时引用期望总质量为一，但单个码字与随机分母的预期比值一般不能只由分子分母的期望推出。训练前段中心可能还在快速迁移，同一商品的硬码也可能变动，EMA 的半衰期存在跟踪滞后。实现时应记录较稀有码字的统计精度和中心交换速度，避免把固定分配的极限性质当成对每一步量化状态的保证。</p>
+<h3 id="section-7">2.3 局部软分配与停止梯度代价</h3>
+<div class="math-display">$$
+q_{i,l,k}=
+\frac{\exp[-d_{i,l,k}/(s_l\tau)]}{\sum_{j\in\mathcal N_{i,l}}\exp[-d_{i,l,j}/(s_l\tau)]}
+\quad (k\in\mathcal N_{i,l}),\qquad q_{i,l,k}=0\quad(k\notin\mathcal N_{i,l}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$d_{i,l,k}=\|\mathbf r_i^{(l-1)}-\mathbf c_k^{(l)}\|_2^2$</span> 是残差与中心的平方距离，<span class="math-inline">$\mathcal N_{i,l}$</span> 取该层最近的 <span class="math-inline">$K_c$</span> 个候选，<span class="math-inline">$s_l$</span> 归一该层的距离尺度，<span class="math-inline">$\tau$</span> 是温度。最靠近的硬分配中心总在候选内。距离最小值唯一时，<span class="math-inline">$\tau$</span> 趋近零，软概率才趋向那个中心的独热分布。候选外没有这项软梯度，意味着缺乏合适空闲邻居的商品只能继续留在拥挤语义区。大幅增加温度会平均候选代价并削弱距离区分。局部机制的真正调节自由度取决于近邻中心的语义距离与热度差同时有多大。</p>
+<div class="math-display">$$
+\widehat{\mathcal L}_{\rm pop}
+ =\frac1{L|B_t|}\sum_{l=1}^{L}\sum_{i\in B_t}\operatorname{pop}_i
+ \sum_{k\in\mathcal N_{i,l}}q_{i,l,k}b_{l,k}^{(t)},\qquad
+ b_{l,k}^{(t)}=\log\frac{\operatorname{sg}[E_{l,k}^{(t)}]}{1/M}.
+$$
+</div>
+<p>符号解释：式（4.4）的 <span class="math-inline">$b_{l,k}^{(t)}$</span> 是归一 EMA 当前读出的对数代价，中心比均匀基准热时代价为正，低于该基准则为负。<span class="math-inline">$q_{i,l,k}$</span> 的梯度可通过残差距离影响编码端和中心，<span class="math-inline">$\operatorname{pop}_i$</span> 让同样的概率移动对高互动商品产生更强的调节。停止梯度的思想可由理想分布导数看到。对规范化分布 <span class="math-inline">$p$</span>，微分额外项 <span class="math-inline">$\sum_k p_k\,\mathrm d\log p_k=\sum_k\mathrm dp_k$</span> 为零，于是对权重项求导即可保留同一分布上的一阶信息。<strong style="color:#2563eb">实际 PAT 用硬分配的历史热度定价，用当前局部软分配传梯度。</strong> 二者状态可能不同，所以实际代理梯度是可计算的近似；归一分布上的恒等式只解释为何不用再对 EMA 对数项反向传播。低热度估计极小的时候，对数仍可能很负，停止梯度去掉了穿过该统计的方差来源，不能替代对数下限和数值稳定性的实现核对。</p>
+<h3 id="section-8">2.4 联合量化训练与下游重编码</h3>
+<div class="math-display">$$
+\mathcal L_{\rm tokenizer}=\mathcal L_{\rm base}+\lambda\widehat{\mathcal L}_{\rm pop},\qquad
+\mathcal L_{\rm GR}=-\sum_{u\in\mathcal U}\sum_{l=1}^{L}\log P_\theta(s_{i_N,l}\mid s_{i_N,&lt;l},S_u).
+$$
+</div>
+<p>符号解释：第一式对应式（4.5），<span class="math-inline">$\lambda$</span> 控制流行度代价与基础分词损失 <span class="math-inline">$\mathcal L_{\rm base}$</span> 的比例。第二式是式（2.1），<span class="math-inline">$\mathcal U$</span> 为训练用户集合，<span class="math-inline">$S_u$</span> 为用户按时间排列的历史，<span class="math-inline">$i_N$</span> 为下一件真实商品，<span class="math-inline">$P_\theta$</span> 为推荐模型在历史及已有真实目标前缀条件下的 token 分布。开始时各码等价定价，随后硬分配逐步给出热度，软候选把分配推出最拥挤的中心，基础损失限制潜在编码漂移。优化结束后再次用普通最近邻计算目录 SID。训练历史和目标都按这版 SID 重新编码，然后按 token 负对数似然训练下游。在推理过程中，目录树只保留有效 SID 路径，beam 用训练好的生成分布保留候选，热度统计和软分配都不进服务图。</p>
+<p>这意味着两代码本不能靠替换一个常量就对同一旧生成器生效。历史特征、离线训练目标、推理 token 词表语义、目录 Trie 和 token 到商品映射都需要来自一致的产物版本。作者对比的 CRAB 先识别拥挤节点再做启发式拆分，GHOST 用邻近头部物品前缀帮助尾部物品并允许不同 SID 长度。PAT 将候选迁移写进基础量化训练，避免额外的可变终止逻辑。它按层降低边际集中，联合前缀依然可能不均匀，同一级多条前缀可以复用热度相同的码字，最终取回的商品还要经归一概率与束宽竞争。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 数据、骨干与对照</h3>
+<figure><img alt="Table 1：三个 Amazon 子目录的规模与密度" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/4.jpg"/></figure>
+<p>Table 1 的每一行是一个 Amazon 类目过滤后的用户物品二部图，用用户数、物品数、互动总量和密度描述规模。Toys 有 19,124 名用户、11,758 件物品与 165,247 次互动，密度是 0.0735%。Sports 是 35,265、18,173 和 293,400 次，密度 0.0458%。Electronic 达到 183,699 名用户、61,028 件物品与 1,608,404 次互动，虽然观测总数最多，规整到用户乘物品的潜在矩阵里却最稀，仅 0.0143%。这三个结果来自类目内部的序列推荐。数据先做五阶过滤，低于五次互动的用户与商品被剔除，至少保留频次这一边界直接影响尾部构成。「尾部 80%」指这个过滤后目录按训练计数排序的尾部，未覆盖每天上新的零历史商品，也无法直接反映长尾类别在全量站点的新品占比。此表同时给效率的外推范围，数万物品和较小码本下的训练每轮时间对百万商品的全量编码有参考意义，资源分布仍需单独测量。</p>
+<p>每个用户按时间升序保留最新一条测试、倒数第二条验证，余下互动训练。历史序列截断到最近 20 项。TIGER 使用 Sentence-T5-base 生成 768 维内容向量，MLP 投影到 32 维残差空间。LETTER 用预训练 SASRec 提取 256 维协同表示，量化潜空间也设为 256 维，并约束量化表示的协同对齐和代码嵌入多样性。两骨干均有四级码本，每级 256 个中心，承诺系数 0.25。附录说明 TIGER 不额外拼接碰撞消解 token，以与 LETTER 使用相同的四级长度。下游采用相同的 T5 风格四层 encoder 和四层 decoder，Trie 约束 beam 宽度固定为 10。附录给出 tokenizer 用 AdamW 以批量 1,024 训练 20,000 轮的配置，下游批量 256、最多 200 轮，按验证 NDCG@5 选 checkpoint。复现时还需核对四级码冲突的实际处理规则，因为「四级长度」和「最终标识唯一」是不同的检查。</p>
+<p>对照按干预位置可读为两组。LogDet 对表示做解相关，ReSN 对预测矩阵施加谱约束，SPRINT 在深层模块加谱正则。CRAB 重分拥挤前缀，GHOST 复用头部语义路径，TWMTL 给位置与低频 token 调权，CARE 在生成时引入与查询相关的推理。SASRec、HSTU 的传统序列模型分数在总表中作为参考。TIGER 和 LETTER 的同骨干对照排除了改变 T5 层数这一因素，但各基线自己的编码和训练路径不同；现有结果无法像移除 EMA 或把局部 softmax 替换成全量 softmax 的独立消融那样，给每个组件分配收益。</p>
+<div class="math-display">$$
+\operatorname{pop}_i=\sum_{u\in\mathcal U}\sum_{i'\in S_u}\mathbf 1[i'=i],\qquad
+\operatorname{Fair}\text{-}\alpha@K=\frac1{|\mathcal U|K}\sum_{u\in\mathcal U}\sum_{i\in\mathcal R_u^K}\mathbf 1[i\in\mathcal I^\alpha_{\rm tail}].
+$$
+</div>
+<p>符号解释：式（2.5–2.6）用训练互动频数确定商品热度。<span class="math-inline">$\mathcal R_u^K$</span> 是评估用户 <span class="math-inline">$u$</span> 的前 <span class="math-inline">$K$</span> 个返回商品，<span class="math-inline">$\mathcal I^\alpha_{\rm tail}$</span> 是按训练热度位于底部 <span class="math-inline">$\alpha$</span> 的商品集合。文中取 <span class="math-inline">$\alpha=0.8$</span>、<span class="math-inline">$K=5,10$</span>。分母是用户数乘推荐位置数，每个位置等权，尾部商品无须命中真实下一项也会增加该值。HitRatio 对每个用户的唯一测试目标判断是否命中，NDCG 还会按命中名次折扣。三个指标可同时增大，但 Fair-0.8 的变化不能独立证明真实长尾需求得到满足。对齐到业务日志时可再按真实目标的头尾分组计算命中，分开判断曝光重新分配和尾部目标找回。</p>
+<h3 id="section-11">3.2 全表主结果与准确率边界</h3>
+<figure><img alt="Table 2：TIGER、LETTER 及对照在三个目录的 Top-K 结果" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/5.jpg"/></figure>
+<p>Table 2 每个目录有六列，先对比 NDCG@5/10、HitRatio@5/10，再看 Fair-0.8@5/10，数值可按概率或比例读。上下两块分别以 TIGER、LETTER 为生成式骨干，区块最下方相对提升取该指标在同骨干对照行中的最强值为分母，并用未舍入结果计算。作者将 24 个准确率格子与 12 个长尾公平性格子分别汇总，报告平均相对提升 3.91% 和 13.03%。裸 TIGER 的 Sports NDCG@5 从 0.0141 升到 0.0164，但同骨干 TWMTL 已达到 0.0157，论文将 PAT 对此格的相对提升记为 4.25%。Sports TIGER Fair-0.8@5 从 0.0539 升到 0.1226，最高的其他去偏对照 SPRINT 为 0.0986，表列提升 24.35%。如果直接对裸骨干计算，同一格会给出更大的约 127.5% 相对变化。两个计算回答的问题不同，前者衡量方法相对最强候选，后者反映这一骨干原始尾部份额低时的变化规模。</p>
+<p>LETTER 加 PAT 的 Sports NDCG@5 为 0.0183，同骨干最高其他行的显示值为 0.0169，对应原表 +8.31%。同样设置的 Fair-0.8@10 从裸 LETTER 的 0.0943 到 0.1531，面对最强对照 LogDet 的 0.1393 得 +9.88%。Toys 区块里 LETTER 加 PAT 的 Fair-0.8@5/10 为 0.2986/0.3452，而 LogDet 为 0.2567/0.3012，对应 +16.31%/+14.59%。Electronic 的 LETTER 块 Fair-0.8@10 则只有 +2.66%，说明收益随数据和截断位置变化。即使同在一个数据集，换骨干后公平性绝对值还会有明显区别，例如 Sports 的 PAT@10 为 TIGER 0.1896、LETTER 0.1531。协同对齐带来的更高命中潜力和尾部曝光可同时受到不同目标的约束。</p>
+<p>只看表内最高的某一列仍有反例。Sports 的 SASRec Fair-0.8@5 为 0.3653，HSTU 为 0.3082，远高于 TIGER 加 PAT 0.1226。Sports TIGER 加 PAT 的 NDCG@10 为 0.0202，也低于 HSTU 的 0.0219。Electronic 的 SASRec Fair-0.8@5 为 0.1244，同类目 PAT 在 TIGER 和 LETTER 下分别为 0.0754 和 0.0557。这些传统模型在表中单列参考，作者汇总的最强基线比较不能扩展成跨架构全胜。更合适的读取方式是同骨干整体向右上方移动，并且保留各传统模型所能达到的曝光区间作为参照。表中没有多随机种子置信区间，不能仅凭小幅相对改善推断排名稳定。特别是基数在百分之几的 HitRatio，绝对变化和可覆盖的用户样本数应放在一起看。</p>
+<h3 id="section-12">3.3 公平性前沿与目标路径</h3>
+<figure><img alt="Figure 4：不同正则设置下的准确率与长尾份额" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/6.jpg"/></figure>
+<p>Figure 4 的每个点表示 TIGER 及一个对照方法在某组设置下的成对结果。左轴是 NDCG@5，靠右代表更高的长尾输出比例，靠上代表更高的命中质量。Sports 中灰色裸模型点靠左下，TWMTL 点较高但横向范围较窄，PAT 有更高的峰值和更靠右的配置。Toys 也能看到 PAT 点群在右上侧，随着设置推动更多长尾曝光，红点的准确率仍有回落。前沿上一点可以优于若干基准点，也不能推出该方法在任意参数下都更好。原图注只列 Sports 和 Toys，图中第三个 Electronic 面板的横轴标为 Unpop@5，且存在多组交叠的点。本文在 Sports 和 Toys 采用 Fair-0.8 口径讨论优势，对第三面板保留原标签，并以 Table 2 等统一表头的数字做正式跨类目比较。若复现实验声称匹配公平性水平，应固定同一计算方式，并在共同覆盖的横轴区间匹配 NDCG；否则横轴移动中还可能包含计算口径变化。</p>
+<figure><img alt="Table 3：Sports 水壶附件目标的两条解码路径" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/8.jpg"/></figure>
+<p>Table 3 拆解 Sports 中用户 11020 的一条历史。最近互动包括训练热度 72 的水壶和 16 的水壶套，留出目标是一件热度仅 7 的军用水壶袋。裸 GR 的目标一级码为 [217]，该分支热度 9,059，在 256 枚根码中第 2；组内 628 件物品有 626 件属于露营。目标前两级分享宽泛的户外用品语义，搜索在第二级之后已剪掉目标，前三名是打火器、绳具和净水片。PAT 的目标一级码 [89] 热度 925，排第 105，86 件物品中有 79 件属于袋类。第二级 [89, 179] 将范围收窄到两个水壶袋，目标四步均存活并最终在第 5 命中。前三项成为水壶杯、另一水壶袋和保护套。排名第 2 的袋子热度为 30，仍然与留出的热度 7 的目标是两个条目，这种差别说明语义相关并不等同于真实下一次选择。这个成功样本将状态变化定位到前缀存活，无法给出全数据里有多少目标经历类似改进，也没有统计新方法把哪些本来能命中的头部商品移出 top-5。</p>
+<h3 id="section-13">3.4 超参数与上游耗时</h3>
+<figure><img alt="Figure 5：正则权重和温度的单变量扫描" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/7.jpg"/></figure>
+<p>Figure 5 左侧两个子图来自 Sports，右侧两个来自 Toys。每个类目分别在温度固定时扫描正则权重，以及固定正则权重时扫描温度。蓝色连线对应左轴 NDCG@5，粉色填充对应右轴 Fair-0.8@5。Sports 所示准确率峰值选在 <span class="math-inline">$\lambda=10^{-6}$</span>、<span class="math-inline">$\tau=1.5$</span> 附近，Toys 在 <span class="math-inline">$\lambda=10^{-5}$</span>、<span class="math-inline">$\tau=1$</span> 附近。Sports 温度 1 和 1.5 的蓝线相近，粉色覆盖变化更明显。Toys 的四个权重点中，准确率从低权重到中间上升，再在最大权重回落；温度图的两端也较低。过强流行度正则会削弱量化质量是作者给出的机制解释，扫描图直接展示的是指标变化，缺少对应的残差重构、两级前缀覆盖或 token 熵测量，尚无从分离峰值形成究竟由哪部分变化主导。各小图显示范围不同，不能比较蓝线的垂直高度与粉色区域高度来判断两项指标的换算。</p>
+<figure><img alt="Figure 6：两个目录的 RQ-VAE 每轮训练耗时" loading="lazy" src="../assets/images/pat-popularity-aware-tokenization/9.jpg"/></figure>
+<p>Figure 6 横轴是每轮运行秒数，浅蓝表示原始 TIGER tokenizer，深蓝表示加 PAT。Sports 从 0.284 秒到 0.291 秒，相差 0.007 秒，约增加 2.46%。Toys 原版为 0.173 秒，PAT 为 0.167 秒，约减少 3.47%。第二组的图中两条柱的上下顺序与 Sports 相反，因此需要按图例颜色读取，避免把它也写成正向开销。两组绝对时间很接近，文章用这一点支持所加计算开销较低。图中没有误差条与重复次数，下降不能当作正则带来的训练提速。式（4.3）使用基础量化已经计算的所有码字距离，正则另加的上界按层、批次与码本大小扩展，相对基础距离计算少一项向量维。论文没有提供目录整次重编码、索引构建切换、训练收敛总耗时或在线 P99 的测量。下游无新算子说明两套图的推理复杂度结构相近，路径分布及 Trie 分支会随 SID 变化，实际请求耗时仍受负载和数据影响。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 什么时候值得改 tokenizer</h3>
+<p>PAT 最可复用的诊断是把目录映射和生成日志一起看。先固定同一语义码本，按训练事件给每一级 token、完整两级前缀分别算热度，再对相同分组计算验证集的生成份额。若少数前缀占据绝大部分训练事件，且正确的长尾目标常在一级或二级出束，量化阶段才有直接可改善的瓶颈。若实际问题出在有竞争力的长尾路径全都进入了束，最后因为下游分数排序落后，重新编码的价值应通过对齐 beam 和同候选池的试验明确。比一味提高尾部曝光阈值更贴近本文证据的目标，是增加真实长尾目标的存活与命中，同时守住头部目标质量。</p>
+<p>应用时可将码本、目录 SID、训练数据、历史行为编码、模型词表和 Trie 视为同一发布版本，先在隔离的回放里测试完整联动。PAT 改动从训练进入，当前线上模型可以保持同样的层数与解码代码，重训模型实际对应另外一套前缀语义。将两代 SID 混读会改变用户历史证据和候选映射，即使日志仍显示合法整数也可能构造出错误上下文。建议回放时对重复 SID、留出目标不可编码、非法前缀和不同版本覆盖进行四类计数，分别说明样本从候选哪一层退出。</p>
+<h3 id="section-16">4.2 局限与跟进</h3>
+<ul>
+<li>三个目录都是 Amazon 类目、五阶过滤加时间留一。最低活跃与零互动商品缺席，目录规模、历史截断和商品更新速率都与在线流推荐不同，长尾结论需要在未做同样过滤或带时间漂移的样本上复核。</li>
+<li>Fair-0.8 按推荐位置计比例，相关性、重复、多样性和真实用户福利各需要独立指标。多个高曝光位置都落到同一窄主题的尾部条目也会升高公平指标，无法据此宣称供给覆盖已普遍改善。</li>
+<li>热度来自观察互动，继承历史分发和供给选择。按热度加权改码本属于调整统计负载，并未构建随机曝光或真实需求的反事实。Figure 3 的折外设计只消除自己的计数进入同码；类目和语义相似性仍影响观察关联。</li>
+<li>代理正则优化各级边际分布，热门物品可能仍共用前两级组合。EMA 的平稳假设及软近邻约束不足以保证训练快速迁移时的全局最优，也无法保证推理层级概率或首级条件分布同幅变化。</li>
+<li>Table 2 汇总为同骨干基线，SASRec/HSTU 在部分曝光或命中列仍领先。作者未给多种子区间，缺少独立 EMA、近邻集合、重构代价实验以及线上广告或推荐收益。在定价方法迁移时应保留收益归因的边界。</li>
+</ul>
+<p>下一步先用同一训练和留出切分审计并对比「常规 RQ-VAE」「加入互动正则」「只做非加权码本使用均衡」三版，记录每级每前缀热度、重构误差、碰撞数和真实目标第几层出束。第二，固定候选规模与选参口径，按真实标签是头部还是尾部拆出 HitRatio、NDCG 和曝光覆盖，并用多个随机种子验证更小的表格差值。第三，在按周更新的目录与长历史回放上测量 EMA 滞后、SID churn、重编码墙钟和日志版本一致性，再决定是否在生产受控流量中验证端到端曝光与用户指标。这类评估最好留出一次真实目录刷新，检查旧历史缓存命中的回退路径与不同版本的有效码率，区分排序变化和服务契约错误造成的覆盖损失。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
