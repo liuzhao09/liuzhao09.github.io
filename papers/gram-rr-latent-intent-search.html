@@ -1,0 +1,161 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>GRAM-RR：用连续多意图状态连接电商搜索的召回与排序 | liuzhao09</title>
+<meta content="连续多意图召回与排序联训，线上试验按请求随机化" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / gram-rr-latent-intent-search</p><h1 class="paper-title">GRAM-RR：用连续多意图状态连接电商搜索的召回与排序</h1><p class="paper-dek">连续多意图召回与排序联训，线上试验按请求随机化</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">多意图检索</span><span class="tag">搜索广告</span><span class="tag">2026-12-11</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>JD.COM</dd></div><div><dt>记录日期</dt><dd>2026-12-11</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 搜索请求在多级级联中经历哪些变换</a>
+<a class="toc-l2" href="#section-3">1.2 连续意图如何保留跨类需求</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 从丰富的离线反馈提炼上线可用的监督</a>
+<a class="toc-l2" href="#section-6">2.2 并行意图分解与空推理推断</a>
+<a class="toc-l2" href="#section-7">2.3 检索对齐和去重</a>
+<a class="toc-l2" href="#section-8">2.4 意图条件化排序与共享训练</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 两份日志、测试切分与共同评估口径</a>
+<a class="toc-l2" href="#section-11">3.2 单分支、四分支与生产回放的离线结果</a>
+<a class="toc-l2" href="#section-12">3.3 消融能定位组合收益到什么程度</a>
+<a class="toc-l2" href="#section-13">3.4 Fast-Thinking 实际省掉的延迟</a>
+<a class="toc-l2" href="#section-14">3.5 多分支的互补和重叠</a>
+<a class="toc-l2" href="#section-15">3.6 请求级线上验证与统计单位</a>
+<a class="toc-l1" href="#section-16">4. 总结</a>
+<a class="toc-l2" href="#section-17">4.1 判断和可复用边界</a>
+<a class="toc-l2" href="#section-18">4.2 局限与风险</a>
+<a class="toc-l2" href="#section-19">4.3 后续核验</a></nav><article class="article markdown-body"><h1>GRAM-RR：用连续多意图状态连接电商搜索的召回与排序</h1>
+<p>京东 Chunyuan Yuan 等人的 GRAM-RR 研究将电商广告搜索中的理由学习、多路向量召回和候选排序放进一套联合训练流程。线上模型从可用的请求上下文得到多个意图向量，每个向量访问全量商品索引，命中后将对应意图状态交给排序模型。离线理由帮助训练共享状态，线上通过空推理块绕开文本生成。论文于 2026 年 12 月 9 日出现在 arXiv 当期列表，本次在 12 月 11 日核对公开版本与正文，独立项目或代码入口未核验到。<a href="https://arxiv.org/abs/2612.12974">论文原文</a></p>
+<p><strong style="color:#c2410c">电商搜索级联分别优化查询理解、检索、相关性和排序，容易在跨阶段传递时丢失信息。离散语义编码会压缩商品的细微差异，每次请求又要在有限自回归路径里覆盖不同查询意图，因此很难同时保证细粒度匹配、多面候选覆盖与低延迟。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 搜索请求在多级级联中经历哪些变换</h3>
+<p>电商广告搜索在同一次请求里同时面对查询理解、商品覆盖和交互预测。商品目录足够大，无法用点击、下单模型对每个商品逐条打分，因此先依赖关键词、类目或向量索引缩小候选，然后用观察候选间差异的模型做排序。用户搜同一关键词时，自己的偏好又会随着浏览记录、价格范围、当前需求发生变化。候选召回阶段为了低成本运行，倾向把请求压成少量离线可索引的字段或向量，精排阶段则可以额外使用候选商品维度的注意力或其他上下文交互。在典型级联中，两部分分别有各自的监督目标和表示接口。召回阶段受限于这些表示，它一旦把某个合理细分需求整体排除，精排即使能正确理解该需求，也没有机会给相关商品提供展现。反过来，召回结果如果只有商品集合和渠道标识，排序模型需要自行重新推断用户为什么会匹配这一商品。两处限制叠加，使系统较难把同一份意图证据从商品发现贯穿到候选比较。</p>
+<p>本文关注的范围是电商搜索广告中的请求级召回和点击、下单预测。一次请求构成一个用户查询上下文，内含用户画像、历史查询和历史点击及当前查询。离线日志为这一上下文提供已有渠道发出的曝光集合。曝光且点击的商品可以进入检索正例，其中也包括后来下单的点击。曝光未点击代表竞争中落选的候选，拿来做检索负例有实际意义，却仍受旧策略、当时的展示位置与库存选择控制。因此日志可以提供某些需求的行为支持，却只能间接反映用户在完整商品目录中的潜在选择。训练样本中希望保留多个有点击支撑的方向，同时需要把仅在离线可见的曝光结果与线上实际可见的请求前缀严格区分。任何依赖当前轮最终点击、订单或待预测候选才能得到的推理文本都不能直接成为线上输入。</p>
+<p>已有生成式召回尝试用一个模型代表索引和商品发现过程。Semantic ID 路线通常先把连续商品语义量化到码本，用多级代码代表商品或分组，再从请求条件下逐级预测代码。码本和有限粒度使代码本身更便于建模，却将同码下更细的 SKU 差异转移到了展开和负载裁剪阶段。若同码商品由历史流行度、点击或交易得分做二次排序，尾部商品可能在候选展开时进一步损失。另一种代价来自解码。一个代码序列中后续 token 依赖更早的 token，扩大 beam 能保留更多可能路径，却会消耗更多步骤内的算力和缓存。提前分到单一较高概率前缀时，多个语义相距较大的查询需求还可能争用有限 beam。反过来，单向量近邻召回避免了多步生成，但通常需要用一个方向折中表达多个满足同词查询的商品簇，细分需求可能被强信号掩盖。</p>
+<h3 id="section-3">1.2 连续意图如何保留跨类需求</h3>
+<figure><img alt="Figure 1 电商请求中的多需求与连续意图" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/1.jpg"/></figure>
+<p>Figure 1 使用同一个户外运动查询，给定正在跑步和低温运动的历史。图上半展示离散召回先逐级生成代码，随后一个代码映射到多个 SKU。不同鞋款、夹克和其他商品在展开环节仍需竞争有限名额。图下半将请求拆成鞋和夹克两个连续方向，分别以十字准星代表检索向量，保留它们与各自相近商品的距离。在这一设计中，鞋和夹克是类别锚点，最终选中的商品来自全索引近邻。商品并不因为类别锚点名称带有鞋或夹克而被硬筛到单一类目，同类多个商品也可保持不同匹配程度。图中描绘的是论文用来解释接口差异的示意，不能由画出的候选认定真实系统一定形成这两簇，分支冗余和每路贡献需看后文量化。排序阶段沿用实际赢得候选的意图状态，示意中粒度就从请求级多意图收缩为对每个候选可接入的分支归属。同个商品如果同时落在两个意图的近邻里，应先比较各分支对它的相似分，再把具备更高匹配分的状态送入后续排序。</p>
+<p>该方案把“生成对象”换成了查询侧的搜索方向。离散令牌继续用于表示可监督的叶类别锚点，但一个令牌并不指定一个商品，也不在推荐列表里占一个固定 SKU 席位。连续向量随后由令牌对前缀做条件化计算得到。上线后各个方向仍在同一个索引上检索，使用同一个候选预算，重叠命中可以按最高相似度合并。因而有两种不同层次的覆盖约束。一种是哪些离线点击能给叶类别训练提供证据，另一种是哪些商品被线上连续方向搜到。前者给表示一个可解释的监督对应关系，后者保留跨类泛化的可能；能否实现这种迁移取决于对比训练、索引近似程度，以及固定候选总预算下各分支的容量。比如增大分支上限能够拓宽对分散需求的覆盖，同时也会让单分支返回的候选数减少，并产生重复占位。这种决策不能只看生成训练指标。</p>
+<p>另一条线索是历史行为能为候选发现补充什么。训练阶段的点击和下单是稀疏的结果标签，无法直接标明一次当前搜索中哪段历史促成了意图，或者商品价格、品牌与用户拒绝习惯有什么关系。论文先让大教师读取更多反馈并概括为文本，再把提炼能力压进能够使用更窄输入的学生。训练最终服务模型时，选择把完整理由块随机留空，让相同的意图目标有机会从纯在线前缀学出来。这样把文本当作训练过程中的中间监督，与把推理过程每次呈现给用户、拿理由去匹配商品词，属于不同可验证命题。第一项关心能否训练出更好的连续状态，第二项分别受文本正确性、可信度及逐步生成的尾延迟约束。论文给出的文字理由由教师合成，它能承载行为模式，也可能继承位置、流行度与历史商业策略造成的偏差，工程上需要把理由作为表征辅助信号来评估。</p>
+<p>这项工作衡量了跨阶段统一的三个层次。首先，检索和排序使用同一次请求前缀以及相关联的分支状态，而商品状态可以离线批量编码和日更索引。其次，训练把正例对齐、相对偏好及互动预测的梯度回传到不同程度共享的模块，补充单独训练时各看各的目标。最后，在线换链路能够观察广告收入和交互指标变化，将离线回放从“历史曝光中的候选匹配改善”延伸到真实请求中的组合效应。三个层次对应不同的证据范围。离线固定曝光上的点击区分不能证明换候选后长期用户满意度，九天的广告收入也无法反推连续状态、训练理由和排序架构各自的效应。全文设计值得读的正是它如何保留各阶段的可部署接口，以及哪些数据能支持跨阶段联合学习的主张。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 从丰富的离线反馈提炼上线可用的监督</h3>
+<figure><img alt="Figure 2 离线蒸馏、联合优化和在线 Fast-Thinking" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/2.jpg"/></figure>
+<p>Figure 2 的 A 部分由右侧教师读取历史查询、点击、当前查询及离线候选反馈，在中间写出行为理由。左侧学生收到等价于服务侧的用户信息和查询前缀，训练自己的理由生成能力。图中某用户价格敏感、较常点击低价手机的文字是辅助监督的一个例子。B 部分进入联合训练，左侧 End2End LLM 从同口径请求输入得到前缀状态、理由和类别对应的意图表示，右侧商品编码器把商品资料变成向量。上方三个目标既有理由及类目标签的生成监督，也有请求与商品的匹配监督和候选上的点击、下单监督。训练中生成理由的输入路径可被整块掩掉，排序还会用与服务一致的预测分支。C 部分展示上线模型的实际依赖，带有空推理块的请求首先预测多个类别 token，再让类别 token 分别与同一个上下文交互得到向量。多个向量查同一商品库，复用召回的商品向量；回流的候选与实际命中时最相似的意图、用户查询前缀一起进入排序 MoE。图里“一个骨干 pass 加并行检索”概括从串行文本生成迁移到共享预填和批量分支的过程，正文仍明确区分预填、选令牌和对独立分支计算隐状态。图中留在训练阶段的教师、理由产出和商品编码本身都不计入线上测量的查询路径。</p>
+<div class="math-display">$$
+r_T=\operatorname{Teacher}_{\mathrm{frozen}}(P_{uhq}),\qquad
+\mathcal{L}_{\mathrm{distill}}
+=-\sum_{\ell=1}^{|r_T|}\log P_{\phi_S}(r_T^\ell\mid P_{uq},r_T^{&lt;\ell}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$P_{uhq}$</span> 是含额外购买与曝光未点击证据的教师提示，<span class="math-inline">$P_{uq}$</span> 只含可服务查询及已发生的用户历史。<span class="math-inline">$r_T$</span> 是冻结教师输出，<span class="math-inline">$r_T^\ell$</span> 和 <span class="math-inline">$r_T^{&lt;\ell}$</span> 是当前与历史理由 token，<span class="math-inline">$\phi_S$</span> 是学生参数。实验用冻结 Qwen3-32B 教师和各自独立的 Qwen3-0.6B 学生、最终模型及物品编码器。学生基于 <span class="math-inline">$P_{uq}$</span> 生成请求级理由并缓存，每请求一份，同一请求的曝光行共用。当前轮候选的行为可影响教师的训练目标，学生前向到最终服务都无需读取该轮离线结果。这样的信息隔离仍不能确保教师理由逐字忠实，因为学生只是学习从更窄输入预测这些文本。</p>
+<div class="math-display">$$
+X(b)=[P_{uq}\oplus\langle\mathrm{think}\rangle\oplus\hat r_S(b)\oplus\langle/\mathrm{think}\rangle],\quad
+P_{\mathrm{intent}}(v_c\mid s)=\frac{\exp(\mathrm{LMHead}(s)_c)}{\sum_{c'\in\mathcal C}\exp(\mathrm{LMHead}(s)_{c'})},\quad
+\mathcal L_{\mathrm{gen}}=\lambda_{\mathrm{cot}}\mathcal L_{\mathrm{cot}}-\frac{\lambda_{\mathrm{intent}}}{M_x}\sum_{v_c\in T^{+}(x)}\log P_{\mathrm{intent}}(v_c\mid s).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\oplus$</span> 为拼接，<span class="math-inline">$b$</span> 是每请求采一次的理由保留开关，<span class="math-inline">$\hat r_S(b)$</span> 在保留时为学生理由，否则为空。论文用 <span class="math-inline">$p_{\mathrm{empty}}=0.9$</span>，<span class="math-inline">$s$</span> 取闭合分隔符隐藏状态，<span class="math-inline">$v_c$</span> 是叶类别 <span class="math-inline">$c$</span> 专用 token。分母只在类别集合 <span class="math-inline">$\mathcal C$</span> 内归一，以此屏蔽普通文本词。<span class="math-inline">$T^+(x)$</span> 是请求保留的点击所涉及的类别 token 集合，<span class="math-inline">$M_x$</span> 是其大小，两个 <span class="math-inline">$\lambda$</span> 是合并系数。只有非空且可见理由才有按理由长度归一的普通下一词交叉熵 <span class="math-inline">$\mathcal L_{\mathrm{cot}}$</span>。多个同类点击共享一个类别目标，因此类别集平均与商品对齐时逐商品平均并不等价。零点击上下文不构造类别监督，也不计算生成及检索项。分支上限同时约束保留正例的个数，点击商品多于上限时按点击次数优先取样。此处从正例得到的多个类别通过同一分布学习，未要求固定生成次序。</p>
+<h3 id="section-6">2.2 并行意图分解与空推理推断</h3>
+<div class="math-display">$$
+z_c=W_z h(v_c;X(b)),\quad v_c\in T^+(x),\qquad
+T_N(x)=\operatorname{TopN}_{v_c\in\mathcal V_{\mathrm{intent}}} P_{\mathrm{intent}}(v_c\mid s_{\mathrm{fast}}),\qquad
+\hat z_c(x)=W_z h(v_c;X_{\mathrm{fast}}),\quad v_c\in T_N(x).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$W_z$</span> 把类别令牌隐状态投到检索空间，<span class="math-inline">$h(v_c;X)$</span> 表示令牌 <span class="math-inline">$v_c$</span> 单独追加到上下文 <span class="math-inline">$X$</span> 后的隐状态。<span class="math-inline">$X_{\mathrm{fast}}$</span> 用空理由块，<span class="math-inline">$s_{\mathrm{fast}}$</span> 是它的闭合位置状态，<span class="math-inline">$\mathcal V_{\mathrm{intent}}$</span> 为类别令牌词表，<span class="math-inline">$T_N$</span> 由一次 TopN 从共享类别分布选出，<span class="math-inline">$\hat z_c$</span> 是对应的服务向量。<strong>每个独立分支都复用相同上下文 KV 缓存</strong>，类别 token 之间不互看，也不串行展开多层商品路径。式（2）在检索训练里用已知的点击类别锚点，而式（3）和式（4）用预测类别及空理由前缀，供在线召回和 MoE 训练使用。这解决了排序训练依赖离线类别目标带来的另一个训练服务错位。</p>
+<p>分支内仍可以从上下文学习到鞋的用途、季节或品牌等更细维度，模型不用在类别列表里为这些属性造一个独立商品编码。此处多样性的直接来源是类别各自的点击集合，算法没有再添加各分支相互正交或候选 Jaccard 惩罚。结果是类别令牌相异可以产生相似的向量，命中候选也可能大量重复。TopN 既决定服务的并行宽度，也在训练时与保留正例规则耦合，所以模型输出时的每路分量数和训练时能覆盖的多个点击共同作用。对于同叶类别内部包含多种价格和用途的查询，样本会把多个点击分给同一向量，较细的多峰结构仍可能被均摊，这是按叶类别监督带来的设计边界。</p>
+<h3 id="section-7">2.3 检索对齐和去重</h3>
+<p>物品侧把标题、类目、品牌、属性和行为统计送入独立商品编码器，做平均池化和线性投影得到 128 维 <span class="math-inline">$e_i$</span>。目录向量在联合训练后离线写入 IVF 索引，论文的线上配置按日刷新。训练负例集合由该请求曝光未点击，以及其他批内请求的保留点击组成，最后去掉当前请求完整点击集合，避免某个当前正例因为在另一请求也发生点击而被当作负例。作者不从全目录均匀抽随机负例，所学排序分界直接受到旧曝光分布和批次构造影响。</p>
+<div class="math-display">$$
+A_c^-=\sum_{j\in B^-}\exp(\operatorname{sim}(z_c,e_j)/\tau),\qquad
+\mathcal L_{\mathrm{align}}=-\frac{1}{|\widetilde I^+|}\sum_{v_c\in T^+}\sum_{i\in I_c^+}\log\frac{\exp(\operatorname{sim}(z_c,e_i)/\tau)}{\exp(\operatorname{sim}(z_c,e_i)/\tau)+A_c^-}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$B^-$</span> 是合并负样本集，<span class="math-inline">$I_c^+$</span> 是保留点击中属于类别 <span class="math-inline">$c$</span> 的商品子集，<span class="math-inline">$\widetilde I^+$</span> 是所有保留的点击，<span class="math-inline">$\tau$</span> 是对比温度，<span class="math-inline">$\operatorname{sim}$</span> 是余弦。单个正商品与整组负例比较，每个正例都有自己的训练项，避免一个很容易命中的商品盖过同类更难的点击。输出是按目标商品数归一的请求级对比损失，同一分支的不同点击不在这个分母里彼此竞争。</p>
+<div class="math-display">$$
+\mathcal L_{\mathrm{rpa}}=-\frac{1}{|\widetilde I^+|}\sum_{v_c\in T^+}\sum_{i\in I_c^+}\frac{1}{|B^-|}\sum_{j\in B^-}\log\sigma\big(\operatorname{sim}(z_c,e_i)-\operatorname{sim}(z_c,e_j)\big),\qquad
+\mathcal L_{\mathrm{retrieval}}=\mathcal L_{\mathrm{align}}+\mathcal L_{\mathrm{rpa}}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\sigma$</span> 是 sigmoid；<span class="math-inline">$e_i$</span>、<span class="math-inline">$e_j$</span> 分别表示匹配当前分支的正商品和合并集中的负商品。RPA 基于相似度差，在对比对齐之外对正负次序单独加约束，公式中没有再加温度。训练共享检索项是两个损失的和。这种搭配可以同时处理相对分数的校正与多个分支各有正例的问题，仍会受到竞争样本标签质量约束，例如已展示却尚无足够观察时间的负例可能引导模型学到旧流量时序。</p>
+<div class="math-display">$$
+\operatorname{Score}(x,j)=\max_{v_c\in A_x(j)}\bar z_c(x)^\top\bar e_j,\qquad
+c^\ast(x,j)=\arg\max_{c:\,v_c\in A_x(j)}\operatorname{sim}(\hat z_c(x),e_j).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\bar z_c$</span>、<span class="math-inline">$\bar e_j$</span> 是归一化向量，<span class="math-inline">$A_x(j)$</span> 是实际检索到商品 <span class="math-inline">$j$</span> 的分支集合，<span class="math-inline">$c^\ast$</span> 为相似度最高的分支索引。每个向量走全目录的最大内积近邻查询；每路返回 <span class="math-inline">$K_b$</span>，限制为 <span class="math-inline">$NK_b\leq K$</span>。相同 SKU 合并、保留最高分，重复后没有再按分支回填，实际进入排序的候选可以低于预算 <span class="math-inline">$K$</span>。归一化内积与余弦在这个接口相符，近似索引仍可能改变各路能访问到的邻居及去重比例。最高分规则明确保留一个意图出处，以供下游处理；同分候选的归属细节未在论文中明确。</p>
+<h3 id="section-8">2.4 意图条件化排序与共享训练</h3>
+<div class="math-display">$$
+X_{x,j}^{\mathrm{rank}}=[h_{\mathrm{pre}}(x);\hat z_{c^\ast(x,j)}(x);e_j],\qquad
+\mathcal L_{\mathrm{MoE}}(x)=\sum_{m\in\{\mathrm{CTR},\mathrm{CVR}\}}\frac{\omega_m}{|D_{\exp}(x)|}\sum_{j\in D_{\exp}(x)}\operatorname{BCE}(y^m_{x,j},\hat y^m_{x,j}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$h_{\mathrm{pre}}$</span> 是请求前缀在推理开始分隔符的状态，配上分支向量和商品表示得到排序输入；<span class="math-inline">$m$</span> 是输出目标，<span class="math-inline">$\omega_m$</span> 是权重，<span class="math-inline">$D_{\exp}$</span> 是日志曝光集合，<span class="math-inline">$\hat y$</span> 是任务塔的概率输出，<span class="math-inline">$y$</span> 是实测二元标签。MoE 的任务专属门用 softmax 混合共享专家，门控汇总后进入本任务的 Tower，最后用 sigmoid。论文的 CVR 定义为曝光到下单的概率，分母覆盖所有记录曝光。CTR 和 CVR 从同一曝光集合分别赋标签，可以利用仅有曝光的无点击请求训练。训练日志中的曝光由旧策略产生，当前模型并未实际召回这些候选，因此此时 <span class="math-inline">$A_x(j)$</span> 取所有预测状态，由其中最相似者作为附着意图。<strong>线上只在实际召回该候选的分支中选择。</strong>这处归属差异值得通过生产回放单独测量。</p>
+<div class="math-display">$$
+\mathcal L_{\mathrm{total}}=\frac{1}{|\mathcal X_B|}\sum_{x\in\mathcal X_B}\left[\mathcal L_{\mathrm{gen}}(x)+\mathcal L_{\mathrm{retrieval}}(x)+\mathcal L_{\mathrm{MoE}}(x)\right].
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal X_B$</span> 为按请求组成的小批，三项分别是生成、检索和曝光排序目标，在批内按请求平均。最终骨干共享三项梯度，生成项也更新 LM head，检索与 MoE 更新投影和物品编码路径，MoE 独有排序训练。离散取 TopN 和分支归属 argmax 本身没有梯度，更新沿被选到的连续状态传播。离线教师和理由学生都不参与联合优化。这样线上需要查询骨干、索引和排序塔，教师文本仍可以在训练时影响类别分布与向量匹配。两条可见数据边界分别在理由是否可在线生成以及候选有没有当前模型的检索出处，论文为前者用空块训练、为后者用全预测分支代理。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 两份日志、测试切分与共同评估口径</h3>
+<figure><img alt="Table 1 两阶段使用的数据与样本单位" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/3.jpg"/></figure>
+<p>Table 1 左列是理由对齐数据，一千万交互记录、六十九万用户查询上下文、四百六十九万用户商品对，平均理由一百零八 token。右列是联合检索排序数据，从过滤后的七天曝光日志得到一亿一千九百万记录，对应二百一十五万用户查询上下文和三千四百万用户商品对。两者大约有六十三万和一百八十五万独立用户，涉及八十二万和三百零八万独立物品。左边的点击、曝光和购买信息用来让离线模型形成理由文本；右边直接提供召回正负样本与排序标签，表内理由长度栏的横线描述这份数据本身不预存对应的理由长度统计。共同请求组里的历史行为严格早于当前请求。时间上前六天用于训练，最后一天保留测试，模型检查点和配置使用另设验证集。在这个口径下，一亿多记录计算的是曝光行规模，一个请求会产生多行，因此以行数估计独立实验样本数会过高。正文把目录描述为十亿级，表中三百零八万是所用日志中的去重物品数，两者描述的集合范围不同。</p>
+<p>召回 R@50 和 R@100 是有已记录点击目标的请求中，前若干返回候选对该请求点击集合的覆盖比例。GAUC 在含点击和未点击的用户组上比较点击打分，并聚合组内 AUC；LogLoss 对同一组曝光上的点击概率做二元交叉熵。两项排序指标固定共同曝光集合，有助于减少模型改变候选分布造成的混淆，但也意味着它们无法反映新渠道独有候选上的实际概率质量。订单头提供训练辅助，表中排名误差仍以点击为目标。训练统一用 AdamW，学习率为五乘十的负五次方，batch 50，dropout 0.05，最多五轮早停。类别向量是 128 维，保留至多十个历史点击，查询和理由截断分别为十六和一百一十 token。论文还回放了由关键词和向量召回、优化 DIN 排序组成的商用级联，供固定日志比较与真实流量实验两条证据交叉查看。</p>
+<h3 id="section-11">3.2 单分支、四分支与生产回放的离线结果</h3>
+<figure><img alt="Table 2 固定候选及评价协议下的离线主结果" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/4.jpg"/></figure>
+<p>Table 2 上半按单输出设置比较 SASRec、BERT4Rec、DIN 等序列方法，HLLM、EGRec、EGR 等大语言模型嵌入方法，以及 TIGER、GSID 和 OneSearch 等离散生成方法。单分支 GRAM-RR 的 R@50、R@100、GAUC 分别为 0.5457、0.6566、0.6482。对比最强表内序列排序参考 DIN 的 0.4132、0.5795、0.6174，三列绝对增加 0.1325、0.0771、0.0308。对离散模型，在单输出范围内 OneSearch 有最强的三项匹配区分参考，GRAM-RR 分别领先 0.0797、0.0347、0.0393。下半把每请求的输出宽度对齐到四，为离散生成提供四条完整语义代码路径，为连续模型提供四个意图向量。对 OneSearch，四分支 GRAM-RR 的 R@50 从参考的 0.5864 到 0.6373，R@100 为 0.7181 到 0.7457，GAUC 为 0.6194 到 0.6456，覆盖与点击区分都提高。对生产回放的 0.5918、0.7246、0.6238，也分别高 0.0455、0.0211、0.0218。</p>
+<p>再看末列会得到不同排序。OneSearch 四输出 LogLoss 为 0.0083，比 GRAM-RR 四分支的 0.0086 还低。单分支 OneSearch 的 0.0085 也明显低于单分支 GRAM-RR 的 0.0142。因此，联合表示的证据主要来自历史点击覆盖和用户内区分力，不能把几项指标写成同时领先。组内 AUC 能提高而交叉熵仍稍差，是因为前者关心顺序、后者还受概率校准影响。论文在对齐宽度之后保留不同系统的商品访问接口，语义码基线按码映射至 SKU，以历史点击和消费分数合成值展开、去重及裁剪，连续模型执行近邻查询。这个比较可以控制每请求输出数与最终候选协议，不能把变更归因为表示连续化这一项干预。训练目标、语义码展开细节和目录读取方式都会作用在结果上。</p>
+<h3 id="section-12">3.3 消融能定位组合收益到什么程度</h3>
+<figure><img alt="Table 3 逐个移除的离线消融结果" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/5.jpg"/></figure>
+<p>Table 3 以默认四分支方案为共同参考。去掉理由监督时，R@50 从 0.6373 下降到 0.6132，R@100 从 0.7457 下降到 0.7409，GAUC 从 0.6456 下降到 0.6387，LogLoss 反而从 0.0086 微降到 0.0085。浅位召回的绝对降幅更大，说明按作者的训练配方保留理由监督对历史点击更早进入候选有益。此消融同时移除教师学生理由迁移及最终模型训练中的理由项，无法单独定位收益是由教师多得到的反馈、学生生成数据、类别预测与理由任务之间共享表征，还是几项共同造成。去掉 RPA 时，R@50、R@100 和 GAUC 为 0.6031、0.7275、0.6368。对齐损失仍在，这部分变化支持显式正负相对次序在现有负样本方案下提供额外监督。效果应与曝光负例及批内负例一起理解，调整采样会改变相对排序目标的难度。</p>
+<p>无 PID 变为单意图，用更窄 serving width 和更低已训练正例上限，R@100 降到 0.6566，但 GAUC 上升至 0.6482，LogLoss 上升到 0.0142。要只检验增加线上分支数的边际效果，可以在固定模型、正例留存和总候选预算时改变前向分支宽度；本文对照把其中若干因素联动了。移除 ICR 用共享 MLP 替换意图条件化 MoE，GAUC 和 LogLoss 分别变为 0.6230 与 0.0125，R@50 和 R@100 也降低到 0.6162、0.7356。检索指标同步变化符合联合训练路径对投影和物品编码的共同影响。由于输入侧意图状态、共享专家结构及门塔容量没有做独立消融，这个比较解释的是采用原完整排序模块的效果。要判断分支出处本身的价值，可用同一 MoE 参数预算、共同召回并冻结商品状态，仅交换真实分支向量、请求池化向量和随机分支的输入。</p>
+<h3 id="section-13">3.4 Fast-Thinking 实际省掉的延迟</h3>
+<figure><img alt="Table 4 显式推理和空推理块的同模型比较" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/6.jpg"/></figure>
+<p>Table 4 在相同骨干与分支解码器上比两条线上推理路径。显式 CoT 需要按 token 生成文字再抽取意图；Fast-Thinking 沿训练时见过的空理由路径直接预测类别，一次得到待计算的分支。切换前后 R@100 为 0.7583 和 0.7457，GAUC 为 0.6528 和 0.6456，P99 从 460.8 毫秒到 41.0 毫秒。两个质量指标保留原值约 98.3% 和 98.9%，减掉约九成端到端 P99；11.2 倍是这两个延迟的比值，基准是显式文本版本。相同权重对比能把提供文本条件的影响与换模型大小区分开，不过仍是作者的受控环境结果。这里的端到端时延纳入请求预填、并行计算意图、ANN、候选去重及 MoE 打分。另一个实验将同台配置下的语义代码方法测为 112.4 至 145.7 毫秒。将 41.0 毫秒与这组范围相除，不能移用显式 CoT 的 11.2 倍；论文也未报告生产级联实际延迟，线上收入与受控延迟属于两个实验。</p>
+<div class="math-display">$$
+t(b)=\max\left(\frac{2N_p}{\beta},\frac{2bN_p}{P_{\mathrm{flops}}}\right),\qquad
+S=\frac{L t(RB)}{t(RN)+t_{\mathrm{MIPS}}}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$N_p$</span> 为骨干参数数，bf16 权重约占两倍参数字节，<span class="math-inline">$\beta$</span> 和 <span class="math-inline">$P_{\mathrm{flops}}$</span> 分别是带宽与持续算力，<span class="math-inline">$b$</span> 是实际批大小。比较中 <span class="math-inline">$R$</span> 为并发，<span class="math-inline">$B$</span> 为语义码 beam 宽，<span class="math-inline">$N$</span> 为意图分支数，<span class="math-inline">$L$</span> 为代码所需串行步数，<span class="math-inline">$t_{\mathrm{MIPS}}$</span> 为近邻查询时间。带宽受限且索引耗时可忽略时，比例朝 <span class="math-inline">$L$</span> 靠近；两路径均进入算力受限后，近似趋向 <span class="math-inline">$LB/N$</span>。模型固定骨干，并省略 attention-cache 与调度开销，不应用于把 41 毫秒外推到碰到索引吞吐极限、突发排队或缓存局部性变化的场景。实测与近似放在一起的价值是指出移除了哪些步，线上占比仍需调用链拆分确认。</p>
+<h3 id="section-14">3.5 多分支的互补和重叠</h3>
+<figure><img alt="Table 5 分支数、余弦与候选重叠" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/7.jpg"/></figure>
+<p>Table 5 前三列沿用两档召回和点击 GAUC，后一组列出状态间平均余弦、分支候选集合的 Jaccard 以及仅一条分支发现的相关物品占合并集的比例。由 <span class="math-inline">$N=2$</span> 增至 <span class="math-inline">$N=4$</span>，R@100 由 0.7228 升至 0.7457，平均状态余弦由 0.7565 到 0.7947，候选交并比由 0.5194 到 0.5792，独家贡献份额从 0.3119 降到 0.1979。用这几列一起读，可以看到增加方向仍扩大可发现点击覆盖，同时每路提供的新信息比例逐渐降低。独家召回使用合并候选集为分母，比例下降不直接等价于独家相关商品绝对个数下降。<span class="math-inline">$N=7$</span> 达到表内较高的 0.7674 R@100，GAUC 为 0.6405，低于四分支的 0.6456，状态相似、候选重叠进一步上升。单分支在本表 GAUC 为 0.6482，召回明显更低，二者形成搜索质量的相对取舍。</p>
+<p>作者用验证集选择四分支，在该点下平均余弦与集合重叠都已经不低，说明同一全目录近邻接口中类别提示给出了差别，也保留有大量共享内容。离线表展示的推荐方向是随宽度的性能曲线，未给单分支调用耗时和每请求去重候选的分布。因此部署对比还需要测有效填充率、每路增量覆盖和尾请求的候选耗尽，尤其对类别偏窄、候选数容易不足的搜索词。测试时固定原论文的分支数变化方案和正例限额，结果才可与该表对齐。进一步固定同一训练检查点做宽度扫描，可以识别上线参数调节会怎样改变贡献。</p>
+<h3 id="section-15">3.6 请求级线上验证与统计单位</h3>
+<figure><img alt="Table 6 京东广告搜索线上九日实验" loading="lazy" src="../assets/images/gram-rr-latent-intent-search/8.jpg"/></figure>
+<p>Table 6 对实际搜索流量随机分请求，持续九天，总使用流量是百分之五。对照采用关键词多路召回、向量召回和优化 DIN 排序，实验替换检索和排序模块。完整方案相对对照的曝光、CTR、CPC、广告收入分别为 +0.32%、+0.30%、+0.51%、+1.15%。去 ICR 版本依序为 +0.56%、−0.17%、+0.21%、+0.61%，表里的显著性来自对每个指标九对日聚合观测做配对 t 检验，作者标记为 <span class="math-inline">$p&lt;0.05$</span>。各行均以生产对照为基线，完整版本和去 ICR 版本之间的相对差值无法用表中对照显著性替代。论文没有给各组具体分流比例，不能把百分之五用在每个实验臂，也没有提供请求量、置信区间或广告支出分布。相对于曝光增加更多但 CTR 下滑的去 ICR，完整组保留正向 CTR 并伴随更多收入，和固定曝光数据上的排序优势一致。这个一致性支持部署组合里的候选分配与下游点击区分共同改善，不能单项估算 CoT 训练的收益。</p>
+<p>线上各指标还可能出现共同业务分母变化。曝光数增加、点击率提高和平均点击价格改变会共同反映到按流量归因的广告收入，不能拿离线 GAUC 的提升直接换算线上收入，也不能用九天的平均广告指标判断长期用户回访、广告主异质性或跨场景影响。以日期作为配对单位能够吸收不少同日流量波动，但九个配对的方差估计较粗，随机请求的多次用户参与、跨日相关性及金额长尾仍需在更细的实验诊断中交代。对重复工程验证而言，应保持原级联与实验组共享可比时间和场景，只在同一竞价与相关性基线上复核候选来源的变化，才能进一步解释哪些线上改进来自更好的搜索相关商品覆盖。</p>
+<h2 id="section-16">4. 总结</h2>
+<h3 id="section-17">4.1 判断和可复用边界</h3>
+<p>我会优先复用候选上携带胜出意图分支的接口。它可以在固定原召回预算与排序训练样本时单独试验，定位哪类商品的相关性受意图解释帮助，也能在多路候选去重之后保留可查的出处。对线上没有能力生成理由的场景，训练时整块遮盖是在服务同口径输入下引入较强教师的一个具体手段。需要分三种表征来验收，从当前可用前缀预测的服务分支、来自点击类别的检索监督分支以及旧策略曝光附着的代理分支，因为论文对三个表示使用了不同的训练和服务数据。一个全局向量指标很难揭示这些分配环节是否稳定。</p>
+<h3 id="section-18">4.2 局限与风险</h3>
+<ol>
+<li><strong>曝光选择偏差。</strong> 用旧渠道产生的曝光和点击构造正负标签，受展示顺序、价格、可售性及既有流量调度影响。近邻局部相似不自动消除历史策略偏差，从小数据回放迁移必须另测原来未见的商品覆盖。</li>
+<li><strong>叶类别锚点精度。</strong> 同一个类目可能覆盖差异很大的预算、用途和风格。按点击次数截断后，稀缺需求更少获得训练机会。固定词表面对商品类目重编和目录扩容也需要管控兼容性。</li>
+<li><strong>多变量消融。</strong> PID 联动保留点击和上线宽度，ICR 更换排序架构，去理由同时改多段训练，现有实验能衡量配置效应。若后续方案基于相同线上接口但训练管道不同，就要拆成对应单变量重新对照。</li>
+<li><strong>受控测时与线上收益口径不同。</strong> 表内 P99 有相同环境条件，缺少线上导流后按并发、词长度及商品索引负载拆解的实测。九天的广告收入结果也没有包含长期用户满意与广告价值的直接观察。</li>
+<li><strong>理由是生成监督。</strong> 教师对行为的文字总结可能延续展示偏差，仅可作为学习表征的训练信号；文本给出的理由可信度、用户级解释和隐私处理都需要独立证据。本文未提供可核验的独立实现，用于复现的语义码展开、硬件负载和索引实现细节仍有缺口。</li>
+</ol>
+<h3 id="section-19">4.3 后续核验</h3>
+<ol>
+<li><strong>在重复率和漏填上找分支价值。</strong> 固定总预算和模型，用用户或请求固定样本逐步开关各路，输出召回前后的点击覆盖、去重后候选数和候选来源重叠。按需求是否跨叶类别分桶，确认多意图在何处优于单向量。</li>
+<li><strong>隔离排序意图与模型容量。</strong> 固定同容量 MoE、相同候选、同一前缀向量和商品向量，以真实胜出向量、全局池化和随机分支为对照，细分有无实际召回出处的候选。用固定曝光 GAUC、LogLoss 与校准曲线同时检查，避免区分改善掩盖概率偏移。</li>
+<li><strong>拆开多阶段推理成本。</strong> 以同样候选预算与并发重测共享预填、追加类别令牌、ANN 去重和 MoE 排序。把受控测时与线上 P50、P99、峰值排队和索引开销对应起来，再与收益按同窗口核对。</li>
+<li><strong>检验理由质量的可迁移性。</strong> 固定训练与服务预算，比较使用教师原始多信息理由、仅前缀教师理由和不添加理由的模型，观察不同查询长度、冷商品和新版类目下的变化。独立记录训练阶段的教师与学生成本，才能评估额外蒸馏是否值得。</li>
+</ol></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

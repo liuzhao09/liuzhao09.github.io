@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>VistaSpec：多轮多模态代理的无损投机解码 | liuzhao09</title>
+<meta content="草稿缓存压缩与特征校正，分别给出解码及冷输入总耗时" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / vistaspec-multimodal-agent-decoding</p><h1 class="paper-title">VistaSpec：多轮多模态代理的无损投机解码</h1><p class="paper-dek">草稿缓存压缩与特征校正，分别给出解码及冷输入总耗时</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">投机解码</span><span class="tag">多模态 Agent</span><span class="tag">2026-12-11</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>Institute of Information Engineering, Chinese Academy of Sciences</dd></div><div><dt>记录日期</dt><dd>2026-12-11</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 多轮轨迹中的草稿退化</a>
+<a class="toc-l2" href="#section-3">1.2 接受长度与每轮毫秒数的双重损耗</a>
+<a class="toc-l2" href="#section-4">1.3 局部复制与旋转位置间隙</a>
+<a class="toc-l2" href="#section-5">1.4 目标隐藏特征为什么随旧图漂移</a>
+<a class="toc-l1" href="#section-6">2. 方法</a>
+<a class="toc-l2" href="#section-7">2.1 按轮剪枝和连续位置重编码</a>
+<a class="toc-l2" href="#section-8">2.2 视觉注意力门控的残差校正</a>
+<a class="toc-l2" href="#section-9">2.3 冻结草稿接口的多深度校准</a>
+<a class="toc-l1" href="#section-10">3. 实验结果</a>
+<a class="toc-l2" href="#section-11">3.1 匹配轨迹、主结果和真实速度参照</a>
+<a class="toc-l2" href="#section-12">3.2 逐轮曲线与长程稳定性</a>
+<a class="toc-l2" href="#section-13">3.3 校准目标和等预算压缩对照</a>
+<a class="toc-l2" href="#section-14">3.4 保留轮数、冷输入与目标前缀命中</a>
+<a class="toc-l1" href="#section-15">4. 总结</a>
+<a class="toc-l2" href="#section-16">4.1 可迁移的接口约束</a>
+<a class="toc-l2" href="#section-17">4.2 局限与下一步</a></nav><article class="article markdown-body"><h1>VistaSpec：多轮多模态代理的无损投机解码</h1>
+<p>Hengjie Zhu、Bo Wang、Dayan Wu 等研究固定视觉语言模型在长交互轨迹中的生成效率。第一作者主机构是中国科学院信息工程研究所，合作机构包括中国科学院大学、中国科学院水生生物研究所和伊犁师范大学。预印本 v1 于北京时间 2026 年 12 月 9 日 16:56 提交，随美东 12 月 10 日批次公开。作者代码入口已核验可访问。 <a href="https://arxiv.org/abs/2612.14598">论文原文</a> · <a href="https://github.com/Senmo996/VistaSpec-official-code">作者代码</a></p>
+<p><strong style="color:#c2410c">直接把为视觉语言生成设计的特征型草稿器用于长程多模态代理，投机解码的加速随交互轮次下降。长历史令草稿缓存膨胀并在删减后留下旋转位置间隙，过去图像同时改变目标模型的隐藏特征，使原草稿器更难提出能被验证通过的续写。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 多轮轨迹中的草稿退化</h3>
+<p>视觉问答通常把图像和问题交给模型，一次输出答案。代理执行屏幕操作或游戏决策时，每一轮输入都会加上新图像、最近回复、已完成的工具动作及环境反馈。一次调用中的回复直接进入下一轮，所见图像密度、重复模板间隔与工具上下文也逐轮变化。上一轮的回复 token 是目标模型的真实生成结果，其在后续调用中既为上下文提供状态，又形成草稿器可以重复利用的局部句法。静态问答中草稿器读到的是简短而相近的特征分布，长期调用中却要面对随轮次扩大的历史、变化的视觉表示和可能超过原设计范围的位置。作者给出的代表轨迹到第六十四轮已有四万余 token。理解各阶段损耗的来源，需要保留轮次索引再比较速度，整个对话的均值容易被较便宜的早轮稀释。</p>
+<figure><img alt="Figure 1：多轮轨迹的速度退化" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/1.jpg"/></figure>
+<p>Figure 1 上半部分以第六十四轮请求表示传统的单轮草稿迁移，冻结目标产出的回复特征带有旧图像影响，草稿侧则仍保留很深的缓存。中间左图以任务为行比较 MSD 在末分段的解码相对速度，横向的一倍自回归参照线可区分真实加速和过阈减速。中间右图以归一化轨迹进度为横轴看跨四个任务的典型走势，末轮下行与上下文积累同时出现。下半部分在同一条输入上示意两个对症操作，缓存由当前观测及最近几轮重排成紧邻的位置，目标特征在进入冻结草稿前经过门控校正，所有候选仍由完整轨迹上的目标核验。这个底部方案预览能够帮助读者理解中间的现象由提案时间与预测准确性共同形成。图里的末轮速度是具体模型、草稿和评测任务的结果。锁定实现和输出对齐条件才可以在别的任务上复查其中的机制；简单减少最大输出数会同时改变解码时间及行为，失去该图刻意保持的比较条件。</p>
+<h3 id="section-3">1.2 接受长度与每轮毫秒数的双重损耗</h3>
+<p>最基本的投机循环先由小草稿生成候选，再由目标模型一次核验多个位置，并在首个不匹配处使用目标 token。设想每次覆盖的真实 token 数明显增加，则相对逐词运行目标模型能省下验证轮数。草稿缓存长时，一轮提案计算的开销增加，而旧截图影响条件分布时，每轮核验能通过的前缀缩短；这两者的方向相同。固定输出轨迹也可以看到耗时差别，意味着简单按任务成功率抽样有时会漏掉主要问题。Gemma 4 配合 EAGLE-3 的案例在接受量大致保持六个 token 时仍出现逐轮验证的加速下降，为长缓存的时延因素提供证据。论文还把有大量唯一推理文本的 OSWorld 回放和较重复的游戏轨迹一起比较，避免只在重复行为上观测结论。</p>
+<figure><img alt="Figure 2：接受长度和草稿时延瓶颈" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/2.jpg"/></figure>
+<p>Figure 2 左图横轴为轨迹的完成百分比，纵轴是每验证轮接受 token。代表性的 HiViS 在非重复 OSWorld 上由早段 4.13 降到后段 2.13，MMFlash 的对应案例为 7.30 到 4.63。右图的横轴改为请求上下文长度，纵轴改为草稿每轮用时。论文列举上下文达到三万四千至四万 token 时，HiViS 由较早的约 45 至 56 毫秒上升到 128 至 196 毫秒，MSD 由 52 毫秒上升到 229 毫秒。两面板各自的自变量不同，因此要沿对应的请求集合解释曲线。左图主要问同一任务走到后面接受率怎样，右图问当上下文变长草稿消耗多少计算。若模型工程指标只记录生成吞吐，既看不出失败提案是否浪费了目标核验，也无法区别 cache 带宽与注意力质量。较合适的分析单位是同一请求、同一输出前缀、同一草稿配置，并行记录接受长度与提案单步用时。作者在相同早晚回复上仍测得速度损失，也降低了回复内容本身改变导致趋势的解释空间。</p>
+<h3 id="section-4">1.3 局部复制与旋转位置间隙</h3>
+<p>大部分轨迹的格式复制和动作字段近邻可见，历史中的更远语法常只是相同提示和无关旧轮。完整注意力允许远处呈现形式相似但语义不对应的旧文本，替换近期提示点上本来够用的注意力质量。作者在 HiViS 上重新取当前轮和前两轮的注意力，随四千以内的早期提示扩展到约十四至二十一千 token，BALROG 的局部质量从 74.2% 下降到 9.9%，Sokoban 从 79.1% 到 8.9%。物理删减能解掉 cache 长度，但删除的是一段原位置上的中间内容，剩余前后块若仍沿用原索引，旋转相位差大，草稿器接收到的并不是它熟悉的短上下文。本文因此区分缓存内容裁剪和位置压缩，后者的收益需要在相同保留行上验证。</p>
+<figure><img alt="Figure 3：旧轮稀释近期注意力并造成位置空洞" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/3.jpg"/></figure>
+<p>Figure 3 的横轴在各格均不同。左上以交互轮数观察当前及最近两轮的注意力质量，右上按轮数统计近期可复制 token 的失败率；Sokoban 的失败率由 5.4% 到 29.3%，BALROG 由 4.2% 到 15.3%。左下向相同的近期窗增加更多旧轮，并区分相邻和随机旧轮，保持目标特征固定以隔离草稿缓存视野。由近期窗口逐渐恢复完整旧轮时，Sokoban 的草稿 top-1 从 85.6% 降到 72.4%，BALROG 从 91.9% 到 85.4%，随机加入的旧轮还更差。右下在固定上下文口径下把有空洞和无空洞的 rotary 位置比较，整段历史的条件下 OSWorld 的 top-1 由 75.8% 到 83.0%，两轮窗下平均增加 2.01 个百分点。这些干预支持“保留的内容和编码位置都会影响草稿准确性”。复制探针基于能从近期找到的输出 token，对需要跨多轮看旧图才可推断的回答，保留近邻不足时方向可以反过来，主文还用保留窗扫描给出了具体失败条件。</p>
+<h3 id="section-5">1.4 目标隐藏特征为什么随旧图漂移</h3>
+<p>即使草稿彻底删除远处历史，目标仍要忠实保留全部图片与对话。冻结目标对回复位置提供的隐向量因此是全历史的函数。作者将旧图画面换成相同尺寸的灰图片，控制视觉 token 数和位置以检查是画面语义还是 token 的存在改变了草稿看到的分布。这个实验更适合解释特定输入构造里的机制，目标模型仍可能利用画面内容判断真实环境，作者并未为目标删除其视觉记忆。另一组特征置换实验保持草稿其他条件不变，把无旧图的目标特征分位置替换进来，进一步区分生成回复向量、全部文本向量与完整去图的影响。</p>
+<figure><img alt="Figure 4：历史图片与目标特征漂移" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/4.jpg"/></figure>
+<p>Figure 4 左图纵轴为有、无旧截图时的回复特征变化相对干净特征范数的比例。历史图片加长时，四组任务从约 12% 至 18% 升至约 33% 至 37%。中图在 Sokoban 和 Crafter 分别看草稿 top-1，真实旧图与灰图的 Sokoban 读数仅由 72.4% 到 71.7%，完全去除旧图 token 后达到 81.4%。只替换一类目标回复或文本特征只恢复其中一部分，论文对旧图造成的 9.0 个百分点损失给出约 5.0 个百分点的置换收益。右图横轴用漂移范数与干净 top-2 logit 间隔之比的分位数，说明小间隔候选更易被相近扰动改变。在第一分位，Sokoban 与 Crafter 的翻转接近零，最高分位达到 48.5% 与 58.1%。分析单位是草稿提议，验证目标仍可在完整历史上纠正，因此这个比例和最终答案错误率要分别读取。对于草稿校准，回复特征回归最好按能否修复局部决策来衡量，原本 logit 相差很大的位置贡献的范数可能很大，却未导致投机结果变化。</p>
+<h2 id="section-6">2. 方法</h2>
+<h3 id="section-7">2.1 按轮剪枝和连续位置重编码</h3>
+<p>VistaSpec 将完整输入交给冻结目标，通过一个接口向冻结草稿提供规整后的历史和校正后的生成特征。设第 <span class="math-inline">$T$</span> 轮请求为系统前缀、先前每轮观测及回复与当前观测的拼接。目标贪心分布决定最终应交给代理环境的 token，所以把这些模块放在目标和草稿之间是输出一致性的切入点。</p>
+<div class="math-display">$$
+x_T=(s,o_1,a_1,\ldots,o_{T-1},a_{T-1},o_T),\qquad
+y_t=\arg\max_v p(v\mid x_T,y_{&lt;t}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$s$</span> 是系统提示，<span class="math-inline">$o_i$</span> 是图像及可见的环境观测，<span class="math-inline">$a_i$</span> 是已接受的历史回复，<span class="math-inline">$p$</span> 是冻结目标策略，<span class="math-inline">$v$</span> 是词表内的候选 token，<span class="math-inline">$y_{&lt;t}$</span> 是本轮已确认的回复前缀。全输入 <span class="math-inline">$x_T$</span> 保留目标模型判断当前屏幕状态所需的证据。草稿将产生多 token 提案，若其第一个失败位置为 <span class="math-inline">$j$</span>，目标仍在相同前缀上恢复正确 token。</p>
+<div class="math-display">$$
+y_j=\arg\max_v p(v\mid x_T,y_{&lt;j}), \qquad
+L_K=|C_K|,\quad \widetilde\pi(C_K)=(0,1,\ldots,L_K-1).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$j$</span> 是首个提案不符的位置；<span class="math-inline">$C_K$</span> 是草稿可见的行，含系统前缀、最近 <span class="math-inline">$K$</span> 个完整观测—回复对和本轮观测；<span class="math-inline">$L_K$</span> 是保留行数；<span class="math-inline">$\widetilde\pi$</span> 把保留行映射到连续位置，之后生成的草稿 token 从 <span class="math-inline">$L_K$</span> 分配后续位置。因目标验证对同一前缀取同一贪心 token，第一次不匹配处会回退并拒绝后续，逐词归纳可得到完整输出一致。平行批核验也应采用相同目标输入、注意力约束、位置和终止规则。对随机生成，须另使用目标与草稿概率衍生的拒绝修正，保证分布一致；随机种子与抽样次数不同会改变单条文本。</p>
+<figure><img alt="Figure 5：目标、校正器、草稿以及全历史验证的接口" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/5.jpg"/></figure>
+<p>Figure 5 上方沿全请求进入目标网络，再循经过校正的特征到候选 logits。左侧视觉注意力支路从目标 prefill 取得被草稿舍弃的旧图和旧文本的权重聚合，左中低秩模块把分组的门控向量乘到降维后的回复特征。右侧供链式与树式草稿逐深度使用，也允许多层块草稿在单次前向生成多个候选槽。底部独立处理草稿缓存，系统提示、末端轮次及当前观察压缩到一段连续位置。顶部右端最后拿组合出的草稿前缀进入完整目标验证。图中表示训练的损失仅反向更新残差适配器，目标与底座草稿的雪花标记在微调前后保持冻结。这个接口将“给草稿怎样的历史”和“给草稿怎样的特征”分开，能用只开压缩、只比较校正目标以及两者叠加的消融识别成本变化。若在服务化时共用 KV 页引用，压缩缓存要按草稿池或视图单独实现，目标页发生移除会使图里承诺的全历史验证条件失效。多模态 RoPE 对被保留图像需要维持原图二维栅格的相对位置；按顺序简单扁平串接全部视觉位置不足以保留该模型的局部几何。</p>
+<p>附录 A 说明，当近期复制源集合 <span class="math-inline">$R$</span> 完整落在保留集合内，并且被比较行的注意力打分固定，裁掉其余行会提高给定源集合的归一质量。公式写成源行与背景行两项，方便把结论的边界写在同一个等式里。</p>
+<div class="math-display">$$
+A_C(R)=\frac{Z_R}{Z_R+Z_{C\setminus R}},\qquad
+Z_S=\sum_{j\in S}\exp(e_j),\qquad
+R\subseteq C_K\subseteq C\ \Longrightarrow\ A_{C_K}(R)\geq A_C(R).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$e_j$</span> 是该步 attention 的缩放打分，<span class="math-inline">$C$</span> 是未裁剪的草稿行，<span class="math-inline">$S$</span> 是用于求和的所选集合，<span class="math-inline">$Z$</span> 是未归一化质量，<span class="math-inline">$A_C(R)$</span> 是归一后属于近期复制源 <span class="math-inline">$R$</span> 的总质量。保留全 <span class="math-inline">$R$</span> 时分子固定，移除背景只能减少分母；若把待回看屏幕的必要行也删掉，前提失效。实际位置变换又会改变部分 <span class="math-inline">$e_j$</span>，所以该性质刻画的是裁剪的直接分母作用，位置部分由另一套原位与重排的实验验证。作者在常见全注意力草稿默认保留两轮，带四千窗口的 DFlash 用八轮来覆盖原本能利用的复制证据；在每轮长度和 <span class="math-inline">$K$</span> 固定时，缓存扫描不会随总轨迹轮数继续增长。</p>
+<h3 id="section-8">2.2 视觉注意力门控的残差校正</h3>
+<p>视觉校正依赖目标 prefill 的最后一个提示查询。作者对每一全注意力层取头平均的最后行权重，按被草稿隐藏的旧图和旧文字分别求和，做带偏置的对数和训练统计标准化。它得到的是请求级信号，在本轮草稿使用的各个生成特征上共享。原生张量内核不必暴露完整矩阵，附录实现针对最后一行重算 query 与 key 的打分。由于目标对旧图的依赖随任务而变，仅把所有历史长度直接作为校正强度会把保留信息和被草稿隐藏的历史混为一类。</p>
+<div class="math-display">$$
+u^{(\ell)}=
+[\log(m_{\mathrm{img}}^{(\ell)}+\epsilon),\log(m_{\mathrm{text}}^{(\ell)}+\epsilon)],
+\quad
+u=[u^{(\ell)}]_{\ell\in\mathcal L_{\mathrm{full}}},\quad z=(u-\mu_u)/\sigma_u.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$m_{\mathrm{img}}^{(\ell)}$</span>、<span class="math-inline">$m_{\mathrm{text}}^{(\ell)}$</span> 分别为目标第 <span class="math-inline">$\ell$</span> 层流向隐藏旧图及旧文字的注意力质量；<span class="math-inline">$\mathcal L_{\mathrm{full}}$</span> 为目标的全注意力层集合，<span class="math-inline">$\epsilon=10^{-4}$</span> 使零质量仍可取对数，<span class="math-inline">$\mu_u$</span>、<span class="math-inline">$\sigma_u$</span> 是校准统计，<span class="math-inline">$z$</span> 是标准化请求条件。首轮没有被隐藏历史，两类原始质量为零；经过变换后的 <span class="math-inline">$z$</span> 不要求逐维为零。单轮、短上下文下的门控近零属于实验学习出的行为，不能一般化为任何分布上严格禁用校正。</p>
+<div class="math-display">$$
+r_\theta(h_t,z)=U\left(g(z)\odot V\operatorname{LN}(h_t)\right)+g_0(z)c,
+\qquad \tilde h_t=h_t-r_\theta(h_t,z).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$h_t$</span> 是目标接口在回复位置的特征，<span class="math-inline">$\operatorname{LN}$</span> 是无参数的 LayerNorm，<span class="math-inline">$V,U$</span> 是秩 64 投影，<span class="math-inline">$g(z)$</span> 为逐分量 sigmoid 门控，<span class="math-inline">$g_0(z)$</span> 为偏移项的标量门控，<span class="math-inline">$c$</span> 是可学习方向，<span class="math-inline">$\theta$</span> 是这些小模块的参数，<span class="math-inline">$\tilde h_t$</span> 为草稿输入。作者将 <span class="math-inline">$U$</span> 和 <span class="math-inline">$c$</span> 初始化为零，从已有草稿行为出发学习减去预测的漂移。校正作用在生成回复行，不覆盖已保留提示的输入行。接口取值因架构而变，HiViS 读取最后层，MSD 在融合前，EAGLE-3 用融合后的投影，DFlash 和 MMFlash 的上下文投影应遵循各自的归一方式。<strong style="color:#2563eb">注意力门控提供请求级历史状态，低秩分量提供 token 级特征方向。</strong>这比用同一个偏置全局改写所有提示更容易在无旧图时回到原有行为。</p>
+<h3 id="section-9">2.3 冻结草稿接口的多深度校准</h3>
+<p>校准阶段对每条完整目标轨迹进行一次教师强制前向，保存压缩后的提示、门控特征、进入草稿的目标表示及贪心回复。使用已知目标 token 让链或树的多个深度都产生草稿分布，短前缀的第一步给根 token，后续把上一深度隐状态及真实的下一个 token 一起输入。冻结目标与草稿本身，梯度沿草稿接口回到校正器。并行块草稿使用根和剩余占位 token 一次产生块内各槽分布，需要匹配当前草稿原本的块生成方式。只有校准使用目标回复标签，上线后的提案必须用模型自己的中间预测，最后由全历史目标重新验证。</p>
+<div class="math-display">$$
+\mathcal L_{\mathrm{CE}}^{\mathrm{ch}}(\theta)
+=-\frac1{|\mathcal V_{\mathrm{ch}}|}
+\sum_{(t,k)\in\mathcal V_{\mathrm{ch}}}\log\hat q^{\mathrm{ch}}_{t,k}(y_{t+k}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal V_{\mathrm{ch}}$</span> 是有效的锚点及前视深度集合，<span class="math-inline">$t$</span> 为锚点，<span class="math-inline">$k$</span> 为相对深度，<span class="math-inline">$\hat q^{\mathrm{ch}}_{t,k}$</span> 是在校正后所给条件下的草稿 token 分布，<span class="math-inline">$y_{t+k}$</span> 是该深度对应的目标贪心 token。按有效深度均值聚合，截断序列尾部等无标签位置不参加。前浅层的错误会直接中止后面部分，保持长草稿前缀需要同时优化多个条件概率。因为训练用 teacher forcing，校准必须在自草稿轨迹上再查看深度存活曲线，才能确认拟合目标与在线行为一致。</p>
+<div class="math-display">$$
+\mathcal L_{\mathrm{CE}}^{\mathrm{blk}}(\theta)
+=-\frac1{|\mathcal V_{\mathrm{blk}}|}
+\sum_{(t,b)\in\mathcal V_{\mathrm{blk}}}\log\hat q^{\mathrm{blk}}_{t,b}(y_{t+b}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal V_{\mathrm{blk}}$</span> 是有效锚点与槽位集合，<span class="math-inline">$b$</span> 为并行槽位偏移，<span class="math-inline">$\hat q^{\mathrm{blk}}_{t,b}$</span> 是该槽位候选分布，<span class="math-inline">$y_{t+b}$</span> 是目标对应标签。相同的多位置对数概率由一次块前向提供，无须把并行草稿改成自回归运行。以这种决策相关的损失拟合特征，目标是恢复目标 token 居前及多步连续被接受。MSE 可恢复一部分位置的平均特征，仍可能为与草稿选择不相关的方向投入校准预算。根据最强草稿组合的实测，校准器约为 0.47M 至 0.53M 参数，使用约 189 至 192 个和评测轨迹分离的请求，每种草稿单独一份。约单卡十五分钟度量的是该设置的适配器校准，重新数据采集、全端系统接入和长期维护仍另算。</p>
+<h2 id="section-10">3. 实验结果</h2>
+<h3 id="section-11">3.1 匹配轨迹、主结果和真实速度参照</h3>
+<p>目标为全注意力 Qwen2.5-VL-7B、交错注意力 Gemma 4 12B 和结合 Gated DeltaNet 与全注意力层的 Qwen3.5-9B。每个目标只与兼容的冻结草稿组合测试，分别用 HiViS 与 MSD、EAGLE-3 与 DFlash，以及 EAGLE-3、DFlash 与 MMFlash。BALROG 子集、VAGEN Sokoban、Crafter 是轨迹式交互任务，OSWorld-Verified 采用回放。主实验每组合以每任务 50 条留出轨迹及八个分段中点构造 400 个测量请求，按真实轨迹尺度加权，在双 A40 上比对。一个百分点的接受变化和一个百分点的相对吞吐变化意义不同。表内每个投机配置先报验证周期内平均接受 token，再报相对于同目标自回归路径的解码加速；自回归行用自己的 token/s 给出参照。目标输出使用逐 token 等价的口径。</p>
+<figure><img alt="Table 1：跨草稿和目标的主要解码结果" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/6.jpg"/></figure>
+<p>Table 1 最醒目的条目是 Gemma 4 12B 与 DFlash 在 BALROG 的 5.79 倍。该列原生 DFlash 已有 4.39 倍，从同一个自回归基线看，加入 VistaSpec 后的相对系数约为 1.32 倍；接受长度从 5.44 升至 5.77，变化小于总体速度，草稿 KV 扫描开销也作出了贡献。在相同 Gemma 的 EAGLE-3 和 Crafter 上，接受长度 5.85 到 5.89，仅小幅改善遂得到 1.84 至 4.21 倍的解码速度。另一个量级是 Qwen2.5-VL 的 MSD，Sokoban 与 Crafter 的原生倍率只有 0.83 与 0.87，加入 VistaSpec 后分别到 2.37 与 2.55，可接受长度由 1.48 与 1.72 变成 4.92 与 5.31。原草稿 MSD 有三万二千七百六十八位置上限，作者在附录再对可完整测试的子集对齐，Sokoban 与 Crafter 的原生倍率仍低于一倍，排除了超原草稿长度上限是唯一原因。27 个主表比较加快，唯一反例在 Qwen3.5 的 Sokoban EAGLE-3，2.18 倍变成 2.07 倍。把这些比率报告成所有多模态草稿器都能获得的统一提升，会同时忽略原生实现、任务分段和窗口架构的差别。若服务接入同类草稿器，最有解释力的是在默认容量和匹配窗口两种条件都复跑一次。</p>
+<h3 id="section-12">3.2 逐轮曲线与长程稳定性</h3>
+<figure><img alt="Figure 6：三个代表性草稿沿轨迹的速度曲线" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/7.jpg"/></figure>
+<p>Figure 6 按八个进度分段画出三套草稿配对，每个面板是一个基准。横轴从轨迹初期到完成，纵轴是解码相对顺序生成的倍率。实线表示加入 VistaSpec，虚线表示对应的相同目标与原草稿，以颜色和标记分别认出。原生方案的长缓存使不少虚线从早段向后下降；例如 BALROG 的 Gemma 4 EAGLE-3 在早段仍快于三倍，向尾部往一倍附近下探，对应的绿色实线抬升后保持在更高范围。Crafter 后段三组实线分化，意味着每种架构的开销和剩余误差不同，并不会都收敛到相同倍率。OSWorld 上独特截图和较长的推理回复产生另一条曲线，平滑度与游戏任务有所区别。图只能说明所给留出轨迹和分段采样下速度更稳。平均速度和末端最低速度应与轨迹长度、最长图片提示和输出长度同时汇报。如果把多个草稿的晚轮全并到一条线，某个草稿末段的跌破一倍只会表现为小幅均值变化。线图的输出仍由目标核验一致性支持，解码快与交互任务评分的优化目标有别。</p>
+<h3 id="section-13">3.3 校准目标和等预算压缩对照</h3>
+<figure><img alt="Table 2：剪枝、连续位置与校准目标的递进消融" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/8.jpg"/></figure>
+<p>Table 2 的严密性来自同一 Qwen2.5-VL-7B 与 HiViS 草稿，固定二十四个任务、760 个请求，在同一行列布局逐项加入模块。只按轮裁剪将 Sokoban 从 2.74 个接受 token 和 1.29 倍提升到 3.66 和 1.91 倍；重编码连续位置进一步到 3.98 和 2.04 倍。Crafter 从原生 2.98 和 1.23 倍，经剪枝 4.08 和 2.08 倍，再到压缩 4.64 和 2.32 倍。只做 MSE 校正对若干场景仍有改善，给 Crafter 得 4.71 与 2.36 倍；只优化第一深度交叉熵却落到 4.36 与 2.20 倍，比压缩已达的速度更低。把目标改为多深度后为 5.53 与 2.66 倍。BALROG 的多深度结果 5.57 与 2.78 倍来自这张消融子集，主表的同名配置另有更大且分段加权的样本，不能把数字的差当做版本的实际回归。消融给的是条件增益，在已有剪枝及位置压缩的基础上训练校正；它没有让目标停止全历史 prefill。窗口本身能精确改变每步耗时，校正还要增加目标取门控和草稿残差的辅助成本。表里的逐组改善已经计入解码比较的相应路径，线上仍需测量这些组件与缓存收敛是否相符。</p>
+<figure><img alt="Figure 7：深层存活率与留一基准测试" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/9.jpg"/></figure>
+<p>Figure 7 左栏上图横轴为草稿深度，纵轴为存活率。预测一次通过取决于前缀各步，尽管单深度交叉熵训练可把第一步的接受率做到 99.4%，用自己提案推进的第三深度条件接受率降至 86.9%。多深度校准最终得到第六深度存活 82.6%，未校正约 58.0%，比较的是从草稿首步到指定深度连续通过的事件。下图的一侧比较基准留一时的速度，全方法含当前域的量有时略高，也可观察到留一几乎恢复全部速度收益。另一侧用单轮视觉问答做门控基本不该介入的负向检查，合计 200 个请求保持输出逐词一致，正常原版也已有一定加速。这项检查覆盖的两个视觉任务和固定草稿比整个代理部署面要窄。原文报告的单轮门控值非常小帮助解释输出为什么仍由原草稿行为主导，精确一致性的根本仍是目标验证。有限训练域外性能检查应沿同一条保留历史与位置路径，用真实待服务的单轮图片画质和语言混合分布复核。</p>
+<figure><img alt="Table 3：相同草稿 KV 预算下的压缩对照" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/10.jpg"/></figure>
+<p>Table 3 固定了后五行每条请求的草稿缓存预算，表中均值为 1,312 个输入 KV 槽，并使用连续位置。原生保留全历史的行 12,721 槽、3.11 个接受 token、1.43 倍，DLite 风格去掉历史的行 598 槽、2.24 个 token、1.38 倍，这两个是不同预算的边界对照。对等预算下，StreamingLLM 风格为 4.55 和 2.32 倍，H2O 风格为 4.63 和 2.35 倍，SnapKV 风格为 4.01 和 2.10 倍，VistaSpec 的只压缩版本为 4.59 和 2.33 倍，完整版本为 5.34 和 2.63 倍。压缩布局与 H2O 的平均候选质量接近，这支持固定预算时保留完整近轮简单有效，也给 2.35 大于 2.33 的小逆例留下位置。完整版本叠加特征校正才在此表成为最高行。排在多个时间点前后的有关图像与文本是否相邻，应由任务验证，不宜只比较申请的槽数。这里的平均值来自 96 个分层留出请求，下一步可在同样的槽预算、一样的连续位置和同一批图片上检查动态配置会不会提高收益，前提是把勘测分数开销计入时间。</p>
+<h3 id="section-14">3.4 保留轮数、冷输入与目标前缀命中</h3>
+<figure><img alt="Figure 8：保留轮数和复制源间距" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/11.jpg"/></figure>
+<p>Figure 8 是默认参数的失败解释。左图以保留轮数从两轮、四轮、八轮、十六轮到全历史为横轴，分别画 Qwen3.5-9B Sokoban 三种草稿的解码倍率。只留两轮提高全注意力 MMFlash 却压低窗口 DFlash 的表现。该 DFlash 六层中五层已经只关注四千零九十六位置，因此很多旧轮原来就不在有效提案范围，机械清成两轮时真正删除的是还在用的中距离内容。右图以复制源之间不足三轮、三至七轮以及无重复分组，标明的是 225、135、40 个请求。三至七轮组覆盖 33.8%，两轮窗中接受长度由 13.36 变成 4.69，与原生 5.23 倍的局部速度比较只剩 1.77 倍。反过来在近距离组，两轮条件可能有收益。保留八轮恢复窗口草稿的相关状态，左图速度超过原生整段。另一类长工作流要问的是是否经常回看几轮前的表单图像或工具反馈，单用已完成的轮数不能预测关键证据有多远。以实际循环重现距离为分层来调试，能够定位同一个目标架构上枝节设计为何出现反方向。</p>
+<figure><img alt="Table D.1：冷输入端到端模型时间与解码分母" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/12.jpg"/></figure>
+<p>Table D.1 和主表匹配的单请求冷输入口径下，每个投机行配对给出解码速度及加上视觉编码、完整历史 prefill 后的模型速度。Gemma 4 与 DFlash 的 BALROG 5.79 倍解码对应 1.09 倍冷端到端；OSWorld 的同一模型组合 3.30 倍解码却有 1.52 倍端到端，后一列基准回复平均 360.7 token，对比 BALROG 56.5 token，因此解码时间的权重更高。Qwen3.5-9B DFlash 的若干行能看到即使解码提升，冷端到端仍与原生相近，例如 BALROG 的 4.99 变 5.52，而 1.42 变 1.41。通过共同输入定义对比这两组分母后，工程上要先确认真实调用是否每轮读取全量旧图。如果 tokenizer、环境工具与排队时间占比很大，冷或热的模型侧改动又只能改善当中的一部分。从原表可以同时读取模型骨干、轨迹输入平均长度、生成长度和基准相对倍数，估测收益时需要四项一起带上。此处的冷端到端也不含线上跨用户调度、排队和环境真实工具开销，保留“模型时间”的措辞可避免把服务 P99 替换进去。</p>
+<figure><img alt="Table D.11：目标前缀复用时的闭环模型延时与显存" loading="lazy" src="../assets/images/vistaspec-multimodal-agent-decoding/13.jpg"/></figure>
+<p>Table D.11 给的是另一轮实测：Gemma 4 在 BALROG、Sokoban 与 Crafter 跑完整六十四轮，三条轨迹共 192 个交互轮、每轮以五个方法测得 960 次无争用模型运行，核对目标缓存复用的 token 达 96.9%。各行把增量 prefill、解码和模型合计用时分开，然后给吞吐归一速度及 GPU-0 显存峰值。BALROG 的目标自回归从增量 prefill 30.9 秒加解码 397.5 秒得到模型总计 428.4 秒；原生 DFlash 合计 120.4 秒，加入 VistaSpec 后 99.1 秒，其中增量 prefill 仍 31.5 秒，作者报相对自回归端到端 4.35 倍。三组 EAGLE-3 加 VistaSpec 从 3.05 至 3.69 倍，DFlash 加 VistaSpec 从 3.42 至 4.35 倍。GPU-0 峰值对比原生 EAGLE-3 少 5.26 至 6.08 GB，DFlash 少 1.66 至 1.98 GB，GPU-1 在各方法保持约 12.8 至 12.9 GB。这组对照的倍数以吞吐归一报告，没必要拿四舍五入的总秒数复算到每位。跨轮保留目标状态后，视觉和原提示 prefill 的分母显著缩小，才出现比冷输入表更强的整模型收益。现场多租户缓存驱逐、滚动上下文、合并 batch 和前缀复用比例下降都会改变测得的收益；应分别测目标页和草稿页各自的失效率。</p>
+<p>随机采样附表覆盖固定模型与两个温度，作者使用概率严格修正的投机拒绝采样，实际与不同种子、轨迹相分离。多 batch 的附录条件主要是 Gemma 4、少数批大小，支持进一步研究服务调度，但宽配置下仍需把合批分布、冷缓存以及错误重试记账。总体速度、目标输出相等、草稿接受率稳定是三种各自独立的验证证据。</p>
+<h2 id="section-15">4. 总结</h2>
+<h3 id="section-16">4.1 可迁移的接口约束</h3>
+<p>VistaSpec 把代理轨迹里两类退化放在草稿侧解决。按轮保留当前观察和紧邻完整轮次，同时以连续位置重建草稿视野。目标全历史 prefill 的最后提示行提供隐藏旧图与旧文字的注意力质量，低秩残差据此为草稿修改回复表征。部署验收应先核对普通自回归和投机路径在同一完整上下文中输出相等，再在固定快照里拆解目标的视觉编码、prefill、核验与草稿提案的用时。近期窗口的内存效果需要按真实 KV 页面分配量加以记录，表里的逻辑槽数和 GPU 峰值来自不同统计单位。目标页常驻而草稿页受窗口限制时，二者的淘汰应有独立度量。对于以模型代理驱动多段视频理解、交互式搜索或检索后的多轮工具场景，可复用这种先约束输出语义、再选择草稿访问历史的结构。用户真正的质量目标仍在目标路径上衡量，速度优化成功主要体现在同质量下的模型计算降低。</p>
+<h3 id="section-17">4.2 局限与下一步</h3>
+<ul>
+<li>保留窗与草稿的可见跨度耦合。三至七轮回看分组暴露了两轮窗风险。将保留窗推广到不同代理时，至少要测近轮、跨轮重复、明确引用旧截图三类工作负载，记录趋势随图像 token 数的变化。</li>
+<li>热前缀结果来自三条轨迹、无争用并且 96.9% 目标 prompt token 复用。这里的累计模型速度不能代入其他严格逐轮 prefill 环境。应先在固定目标缓存命中率和复用状态下分别测冷与热，再查看失效及合批发生时的模型侧尾部延时。</li>
+<li>各草稿需要和架构相配的修正器，特定门控在单轮小样本上趋近零只证明有限分布中的表现。长历史若以文本居多，或含更多界面图像与工具结果，注意力质量与有效漂移不一定沿训练规律变化。对实际部署宜为不同接口版本固定相同前缀做输出和通过深度回归。</li>
+<li>训练损失使用 teacher forcing，真实在线状态来自草稿自己的提案。即使汇总深度存活提升，任务及回复长度不同会使个别深度受损；应观察条件接受和从首词开始的累计存活两个分母。运行配置中的温度则要分别检查精确贪心和严格拒绝修正是否具备各自条件。</li>
+<li>验证核与缓存稀疏实现选定后，进一步复查输出终止原因、跨轮目标状态复用的键，以及压缩前后的图片相对位置。在短输出代理工作负载中，先锁定视觉编码与 prefill 再调保留轮数，能判断应优化的是目标前缀缓存还是草稿路径。</li>
+<li>如果要把静态保留轮数改成随负载调整，应用长度、重复距离和可用容量分开做独立变量，承担探测或重排的附加计算。先在可重复的 Sokoban 样本复现三至七轮失败，再切到非重复的桌面轨迹核对，以免只在局部复制多的场景中得到漂亮速度。</li>
+<li>复现成本应分别报告每种草稿适配器的校准时长、版本维护压力和线上每请求多出的门控读数。建议同时采用相同模型上的无校正压缩和相同预算的一种选择式缓存，再比较新增模块的边际收益。</li>
+</ul></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
