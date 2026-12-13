@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>OPQSpec：让低比特草稿保住投机接受率 | liuzhao09</title>
+<meta content="固定投机管线比较草稿量化对执行时间与接受率的共同影响" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / opqspec-draft-quantization</p><h1 class="paper-title">OPQSpec：让低比特草稿保住投机接受率</h1><p class="paper-dek">固定投机管线比较草稿量化对执行时间与接受率的共同影响</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">投机解码</span><span class="tag">量化</span><span class="tag">2026-12-14</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>Wuhan University</dd></div><div><dt>记录日期</dt><dd>2026-12-14</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 接受率失配从何而来</a>
+<a class="toc-l2" href="#section-3">1.2 困惑度与验证成本</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 子层激活代理</a>
+<a class="toc-l2" href="#section-6">2.2 预算分配和二阶重构</a>
+<a class="toc-l2" href="#section-7">2.3 承诺前缀上的预验证</a>
+<a class="toc-l2" href="#section-8">2.4 冻结整数码后的尺度校准</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 主要结果与可比分母</a>
+<a class="toc-l2" href="#section-11">3.2 同引擎量化与适宜比特</a>
+<a class="toc-l2" href="#section-12">3.3 草稿匹配与流水调度</a>
+<a class="toc-l2" href="#section-13">3.4 资源口径、保真和扩展</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 可迁移判断</a>
+<a class="toc-l2" href="#section-16">4.2 四个使用限制</a>
+<a class="toc-l2" href="#section-17">4.3 三项复现检查</a></nav><article class="article markdown-body"><h1>OPQSpec：让低比特草稿保住投机接受率</h1>
+<p>武汉大学的 Ziyang Ma、Zihong Zhang、Zuchao Li 与小米的 Baoyuan Qi 研究独立草稿和学习式草稿的推理量化。他们先用全精度草稿的显著响应、方向和通道分布指导混合精度，再让目标模型更早验证已产生的前缀。论文于 2026 年 12 月 10 日提交 arXiv。作者仓库已核验可访问。 <a href="https://arxiv.org/abs/2612.16478">原论文</a> · <a href="https://github.com/whucs21Mzy/OPQSpec">作者代码</a></p>
+<p><strong style="color:#c2410c">量化草稿会减少推理开销，却也可能让目标模型更少接受草稿提出的 token，从而抵消速度收益。投机解码中的草稿需要在具体前缀上匹配目标分布，即使量化后的草稿仍能流畅生成，局部排序偏移也可能让验证提前终止。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 接受率失配从何而来</h3>
+<p>自回归模型每次根据已提交前缀生成一个 token，下一次前向需要包含这个输出。使用一个小模型送来若干候选时，目标模型在一次前向里可以同时求出多个候选位置应有的概率。这利用了验证可并行而生成串行的区别。顺利时多个提议一次提交，少等几次大型前向。草稿本身仍要依次产生候选，也要加载其权重、维护自己的 KV 并等待目标作出决定。当被拒绝的位置前移，目标多算的后缀和草稿预先发出的后缀都可能得不到任何已提交 token，即便每一步草稿前向都有独立的性能提升。</p>
+<p>低比特权重量化通常对某一层的校准输入寻找重构误差小的权重近似，运行时读取更紧凑的权重，再由算子解包。草稿权重越小，轻量请求常越省读带宽。FP16 草稿并不总能与目标相同，量化要保住其已经适合验证的部分，尤其是概率接近的决策。可行的两个词都适合当前语境，但只要贪心次序翻转，它们不能互相替代。标准随机采样也会考察给定候选的草稿概率和目标概率，分布变化会影响实际接受。旧的位宽评价因此不足以预测候选在目标模型中能存活多深。</p>
+<figure><img alt="Figure 1 草稿量化改变目标可验证前缀" loading="lazy" src="../assets/images/opqspec-draft-quantization/1.jpg"/></figure>
+<p>Figure 1 依次对照稠密参照、早期首选翻转、语义漂移和论文方案。第一行绿色框标出期望的路径。第一类错误在前几个位置把另一个仍符合语法的词排在第一，之后原本很流畅的序列在这轮失去提交资格。第二类错误强调前部选择变化后，后续概率要在另一个因果前缀上计算，原本条件下的后缀比较已失去意义。最下列仍保留一个末尾失败点，说明作者希望推迟首次拒绝并让更多工作被使用，方案不保证整段总被接收。右侧相似候选的条形及中间的向量方向示意用于解释发生机制，颜色和序列是论证示例，不能当作某数据集的拒绝频率。把失败点从前段移到后段能够提高周期产出，也会改变流水线中需要取消的已经发出但是尚未提交的工作。对使用语义 ID 的推荐生成，近义替换甚至可能对应另一件商品，同样的首拒位置统计比整句可读性更值得跟踪。</p>
+<h3 id="section-3">1.2 困惑度与验证成本</h3>
+<p>作者把验证中的不同失败用局部排名诊断。软拒绝和致命拒绝分别着眼于前几个选项的排序变化与目标首项落到较宽候选集之外。前者说明对一个相邻决策尚有近似备选，后者提示当前前缀上的分布错配更大。两者由切分口径定义，有助于分析量化器保留了哪些信息。服务最终仍由按顺序接受的长度及每个周期的时间决定。如果首个错误在第三位，后面看似同样正确的候选没有机会被这一轮使用。因此不能从孤立位置 top-k 的命中率直接相乘得出端到端吞吐，实际前缀和验证路径是条件相关的。</p>
+<figure><img alt="Figure 2 三比特草稿的目标接受与语言模型困惑度" loading="lazy" src="../assets/images/opqspec-draft-quantization/2.jpg"/></figure>
+<p>Figure 2 把同一类三比特 Llama-2-7B 草稿的三重测量放在一起。左图针对 70B 目标，柱子按左右纵轴给两类拒绝诊断，折线上的数值是平均接受 token（MAT）。余弦单项相对 MSE-only 削弱早期排序翻转，KL 单项降低落出更宽候选带的比例。联合配比两类诊断都没有达到所有单项的极值，却让接受长度从 3.21 到 3.79。右上是 Penn Treebank 困惑度，MSE 的 38.2 低于联合的 57.0；右下 MT-Bench 判断顺序反过来，联合在 13B 与 70B 方案达约 3.86 和 3.79。这里改了目标函数后还要重新量化，三个小图的评价对象、分母与执行指标各自独立。曲线体现草稿困惑度低可能仍不足以保住目标最在意的局部判断，不能从纸面反推困惑度在其他模型或预算下一概无用。给服务设验收指标时，最好同时记目标熵分层、草稿吞吐和被报废的候选数。</p>
+<p>论文把问题分解成两笔账。一笔是相同草稿速度下平均能验证通过几个提议，另一笔是验证还没给出结果时，两路设备做了多少有效工作。只提升接受率但保留原来的排队方式，会少回滚却可能继续等待草稿完整吐出一个块。单独改流水则能隐藏等待，但配合高拒绝率的草稿时，正在计算的下一段经常作废。混合精度和预验证因此被分别设置对照。作者保留同一引擎的对照，又在同一草稿和位宽不变时比较 PEARL 与不同预验证窗，这使实验可以归因于具体接口而非把两个手段的总收益当作单一机制。</p>
+<p>对推理工程也必须明确实际吞吐的分母。少数双卡小批次下的短测，模型加载、暖机、通信拓扑和底层核足以改变一个方法在自回归基线中的排序。分配专门草稿卡后，一次请求产生 token 的速度可以提高，单位卡吞吐可能提高得少。生产端还有请求长度分布、排队和缓存命中结构，响应时间的预填充部分常不随验证步下降。因此读本文要把全精度草稿、目标自回归、优化前调度、已有手写核视为四类不同参照，在同一配置里解释它们各自的百分点。</p>
+<p>还需要理解推理时的两个状态边界。模型将单个候选写入投机缓冲并不意味着它已进入承诺前缀，只有在目标延续同一历史验证后，后面的用户可见输出才会变化。一旦第一次拒绝，已经计算的长尾会转为无效吞吐，即使后面的 token 恰好符合语言常识也不能提前使用。多卡部署还会在两个状态间交换概率、已接受数量及纠正 token，单看候选产生速度遗漏了这一同步对下一轮何时能完成的影响。早验证给流水线更早反馈，量化评分让这个反馈更有可能确认前缀。两者解决的是同一个验证环节里的不同阻塞。作者用同一个草稿与同一个目标分别比较调度，可以直接考察预验证会不会在接受率相近时缩短单位生成墙钟时间。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 子层激活代理</h3>
+<p>对同一个校准输入，浮点草稿的子层输出作为参考，候选低比特格式经试量化后得到另一组输出。<strong>幅值、特征方向和通道相对分布共同决定子层的分配优先级。</strong>显著性用幅值幂次的归一化权重，默认指数 1.5。量化前后的输出仍在同一尺度时，在平方误差里给大幅度响应更大的预算，会让普通元素的数量不至于把少数关键离群点的失真完全淹没。余弦度量整体方向，通道 KL 度量相对分布；某个候选即使拟合均方值，也可能把少数高激活通道的相对次序挪动，从而影响后面靠近决策边界的 token。</p>
+<div class="math-display">$$
+S=\frac{(|Y|+\epsilon)^\alpha}{\operatorname{mean}((|Y|+\epsilon)^\alpha)},\qquad L_{\mathrm{W\text{-}MSE}}=\operatorname{mean}\!\big(S\odot(Y-\hat Y)^2\big).
+$$
+</div>
+<p>符号解释　<span class="math-inline">$Y=WX$</span> 是以校准特征 <span class="math-inline">$X$</span> 求得的浮点激活，<span class="math-inline">$\hat Y=\hat W X$</span> 为量化结果，<span class="math-inline">$S$</span> 是逐元素权重，<span class="math-inline">$\epsilon$</span> 避免零值病态，<span class="math-inline">$\alpha$</span> 决定大幅值元素获得多少额外关注，<span class="math-inline">$\odot$</span> 逐点相乘。式（4）和（5）刻画的是同一批校准位置上的激活差，优化方向由参考草稿决定，不涉及运行时调用目标模型。幅值大并不保证每个数据域都重要，样本和校准长度须随目标业务核验。</p>
+<div class="math-display">$$
+L_{\cos}=1-\cos(Y,\hat Y),\qquad P_{\mathrm{ref}}=\operatorname{softmax}(h/\tau),\quad P_{\mathrm{test}}=\operatorname{softmax}(\hat h/\tau),\qquad
+L_{\mathrm{KL}}=\sum_i P_{\mathrm{ref},i}\log\frac{P_{\mathrm{ref},i}}{P_{\mathrm{test},i}}.
+$$
+</div>
+<p>符号解释　<span class="math-inline">$h,\hat h$</span> 是可对齐的通道向量，<span class="math-inline">$i$</span> 为通道索引，<span class="math-inline">$\tau$</span> 是平滑温度，默认 10，<span class="math-inline">$P$</span> 表示同一激活向量内的通道分布。式（6）惩罚高概率通道在量化后失配，余弦惩罚方向偏离。通道维的 softmax 和输出词表上的 softmax 不共享解释。论文此处使用可测的中间表示代理，是否能捕捉末端接受变化需要输出层及系统实验支持。</p>
+<div class="math-display">$$
+\begin{aligned}
+A_{\mathrm{outlier}}&amp;=\exp\!\left[-\frac{L_{\mathrm{W\text{-}MSE}}}{\operatorname{mean}(Y^2)+\epsilon}\right],&amp;
+A_{\mathrm{KL}}&amp;=\exp(-L_{\mathrm{KL}}),\\
+A_{\cos}&amp;=(1+\cos(Y,\hat Y))/2,&amp;
+S_{\mathrm{total}}&amp;=\lambda_1 A_{\mathrm{outlier}}+\lambda_2 A_{\mathrm{KL}}+\lambda_3 A_{\cos}.
+\end{aligned}
+$$
+</div>
+<p>符号解释　三个 <span class="math-inline">$A$</span> 分数都在零和一之间，越接近一代表候选更贴近参考；<span class="math-inline">$\lambda$</span> 是非负和为一的组成权重，默认分别为 0.6、0.1、0.3。式（7）把不同量纲的目标编成单一可排序代价，便于下一步分配位宽。分量任何一个很强都无法独自保证接受率，且所有地方使用同一比例会把不同层的阈值依赖压缩为一个最佳折衷。附录对温度和 KL 层范围做的再量化实验正是在校验这类敏感性。</p>
+<h3 id="section-6">2.2 预算分配和二阶重构</h3>
+<p>每个候选编码指定子层内的比特混合、分组大小和尺度编码。作者以搜索在预算之内选各子层格式，对误差很大的少量组件加更重惩罚。计算预算包含权重码、尺度和额外元数据，不能用整数码标称位宽直接和模型体积画等号。文中用模拟退火搜索格式分配，再对选定的每层编码使用 GPTQ 式二阶补偿。自由格式的层内搜索先回答字节放在哪些组件，补偿过程回答在既定位宽下怎样修正逐列舍入。</p>
+<div class="math-display">$$
+\min_{b_1,\ldots,b_{N_{\mathrm{sub}}}}\sum_{k=1}^{N_{\mathrm{sub}}}(1-S_{\mathrm{total},k}(b_k))^p
+\quad\text{s.t.}\quad
+\sum_{k=1}^{N_{\mathrm{sub}}}\operatorname{cost}_k(b_k)\le W_{\mathrm{budget}}.
+$$
+</div>
+<p>符号解释　<span class="math-inline">$k$</span> 遍历注意力和 MLP 子层，<span class="math-inline">$b_k$</span> 指定其一种格式，<span class="math-inline">$\operatorname{cost}_k$</span> 以比特计，<span class="math-inline">$W_{\mathrm{budget}}$</span> 对所有子层设总上限，<span class="math-inline">$p$</span> 通常在 1.5 到 3.5 之间。式（8）的高次惩罚面向少数大的局部退化，与简单按一层单个 MSE 排名不同。预算约束控制存储而没有囊括核占用，实际草稿速度仍须在上线内核的匹配控制里测量。</p>
+<div class="math-display">$$
+H=2XX^\top,\qquad
+\delta_F=-\frac{w_q-\operatorname{quant}(w_q)}{[H_F^{-1}]_{qq}}\,(H_F^{-1})_{:,q},\qquad
+\eta_{\mathrm{traffic}}=\frac{16\sum_i N_i}{\sum_i N_i b_i}.
+$$
+</div>
+<p>符号解释　<span class="math-inline">$F$</span> 为当前行尚未量化的权重索引，<span class="math-inline">$q$</span> 是刚被舍入的权重，<span class="math-inline">$H_F$</span> 是校准 Hessian 的相应子矩阵，<span class="math-inline">$\delta_F$</span> 把这次舍入误差沿协方差传给剩余量。式（2）在固定层编码后执行，<span class="math-inline">$N_i,b_i$</span> 分别是某种位宽的权重数和有效码宽，式（3）的 <span class="math-inline">$\eta_{\mathrm{traffic}}$</span> 对照 16 位给出理想权重传输倍率。它没有覆盖解包时间、尺度元数据、带宽争用、跨卡验证或 KV 更新。前两式限定的是层级工作，后式只是端到端加速可以参照的资源分量。</p>
+<h3 id="section-7">2.3 承诺前缀上的预验证</h3>
+<p>令目标和当前草稿在同一个承诺前缀上给出词表分布。标准拒绝采样先用比值决定候选是否保留，第一次拒绝只从正差分校正分布重新取一个 token。公开实现需要在提交前保存草稿当时用于采样的分布，目标算出的也必须是同一前缀，而不是使用预先发出却还未确认的其他分支分数。贪心变体仅检查两边首选是否一致，出现错位时提交目标首选并清理后续状态。</p>
+<div class="math-display">$$
+P(\mathrm{accept}\ \tilde{x}_i)=\min\!\left(1,\frac{p_i(\tilde{x}_i)}{\hat q_i(\tilde{x}_i)}\right),
+\qquad p_i'(v)\propto \max\{p_i(v)-\hat q_i(v),0\}.
+$$
+</div>
+<p>符号解释　<span class="math-inline">$i$</span> 是当前提议位置，<span class="math-inline">$\tilde{x}_i$</span> 由草稿 <span class="math-inline">$\hat q_i$</span> 取出，<span class="math-inline">$p_i$</span> 是指定目标的词表分布，<span class="math-inline">$v$</span> 为校正词表中的候选。式（1）给出的接受量及剩余量之和在精确算术下等于 <span class="math-inline">$p_i$</span>。单步期望接受 <span class="math-inline">$a(p,q)=1-\operatorname{TV}(p,q)$</span>，于是 <span class="math-inline">$|a(p,\hat q)-a(p,q)|\leq\operatorname{TV}(q,\hat q)$</span>。这条界只涉及相同前缀，不能保证有限精度逐 token 一致，也不能由通道 KL 直接推得某个任务的整段接受长度。</p>
+<p>作者根据校准接受长度提前发一个短段，随后将同一块的其余提议继续生成，与目标验证刚发生的短段重叠。若通过，则后续逐块运行。<strong style="color:#c2410c">一旦拒绝，预先生成的后缀失去读写资格。</strong> 运行时取消依赖旧前缀的投机内容、实现两路 KV 对齐，再从校正后的承诺前缀启动。经验规律是多数位置可较高概率通过，而个别困难位置将条件接受骤降至接近零。均值用来订窗口，校准和任务评估过程保持分开。</p>
+<div class="math-display">$$
+W_{\mathrm{emp}}=\min\{\gamma-1,\max\{1,\lfloor\mathbb E[L]\rfloor\}\},\quad
+\Pr(A_i\mid A_{&lt;i})\approx
+\begin{cases}1-\varepsilon &amp; \text{stable}\\ \delta &amp; \text{critical}\end{cases},
+\qquad
+T_{\mathrm{ideal}}=d+v+(m-1)\max\{d,v\}.
+$$
+</div>
+<p>符号解释　<span class="math-inline">$\gamma$</span> 是整块提议上限，<span class="math-inline">$L$</span> 为校准中每周期接受草稿 token 的数量，<span class="math-inline">$A_i$</span> 表示位置 <span class="math-inline">$i$</span> 可接受，<span class="math-inline">$\delta$</span> 是临界位置的低通过概率。式（9）是经验模型，独立双设备不取消时式（10）描述段计时，<span class="math-inline">$d,v$</span> 是草稿、验证耗时，<span class="math-inline">$m$</span> 是流水段数，最开始同时支付两个阶段耗时，稳态按慢支路推进。WikiText-2 上 7B→13B 和 7B→70B 的平均长度分别为 3.20、4.42，换算后用 PV3 和 PV4；目标和草稿更迭或请求类型改变，要核对目前前缀下的接受形态。</p>
+<figure><img alt="Figure 3 混合精度和早验证如何连接" loading="lazy" src="../assets/images/opqspec-draft-quantization/3.jpg"/></figure>
+<p>Figure 3 上方左边把激活离群、角度和分布分别画出来，编码器给受扰较明显的模块不同位宽的选择。上方右边交代预验证长度和完整草稿块是两个独立控制量，接受长度分布供前者选值。下方用短窗两 token、整块六 token 演示起步与恢复。最左边预填充后先送出两个 X 序列候选，草稿同时补齐该块后缀。目标的 Y 输出与候选一一对照，出现红色错位时，从首个拒绝处的校正结果更新承诺前缀。后续灰色候选意味着它们虽然已算或已启动，却不能对当前提交序列再起作用。待早期候选顺利通过，预验证后产生的尾部以及下一块可在两设备交替工作，让目标读取已齐备的候选时不必等待草稿空闲。请区分有状态恢复和理想流水。图中回退段已经消耗了时间，流水最前、最后也存在不能完全隐藏的耗时。部署中还应记同步、跨卡传输与投机缓冲区清理，来验证独立流下的等待是否真从关键路径消失。在同权重的 Table 8 中 MAT 几乎平，而 PV4 的吞吐仍提高，正好可以落回这一张图判断是哪里省下了时间。</p>
+<h3 id="section-8">2.4 冻结整数码后的尺度校准</h3>
+<p>分配结束后，论文可选择在相同组分配和整数码下调整组缩放。要保住的训练信号为浮点草稿的 top-32 词表分布，训练数据用 WikiText-2，128 训练段和 16 验证段、各 2048 token。分配与校准先后独立，实测先用验证 top-1 一致率筛选，再以交叉熵比较。额外参数折叠到原尺寸的尺度表示后可继续用核读取既有权重包。对由独立小草稿转为学习式提议头的场景，附录分别规定指令数据和尺度张量，主文仅报告对应实现的实验点。</p>
+<div class="math-display">$$
+s_g'=s_g\exp(\theta_g),\qquad
+L_{\mathrm{PQD}}=-\mathbb E_t\!\left[\sum_{v\in V_t}\bar q_t(v)\log\hat q_{\theta,t}(v)\right]+\eta R(\theta).
+$$
+</div>
+<p>符号解释　<span class="math-inline">$s_g$</span> 是组原尺度，<span class="math-inline">$\theta_g$</span> 为有界对数因子，<span class="math-inline">$V_t$</span> 是浮点草稿在位置 <span class="math-inline">$t$</span> 的前 32 个候选，<span class="math-inline">$\bar q_t$</span> 为候选集内重归一概率，<span class="math-inline">$\hat q_{\theta,t}$</span> 为量化草稿在该位置预测的概率，<span class="math-inline">$R$</span> 惩罚过大的对数尺度改变，<span class="math-inline">$\eta$</span> 为正则系数。式（11）更新有限参数并保持整数码冻结。其拟合对象是参考草稿，任务上若原草稿和目标分歧严重，校准收益仍有上限。主文 80 条 MT-Bench 首问中的尺度控制保持 PEARL 固定，不能把这组变化和主表不同硬件下的平均速度直接相乘。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 主要结果与可比分母</h3>
+<p>主要任务按 HumanEval 代码、GSM8K 数学和 MT-Bench 对话区分，采用 Llama-2-Chat、CodeLlama-Instruct 与 Vicuna 的多个 7B 草稿、13B 至 70B 的目标。Table 1 的任务约定为 512 输出 token，报告同一单元的目标自回归速度归一结果。看草稿小模型单测，用 FP16 草稿做分母。看 MAT，用一个逻辑验证周期内成功接受的草稿候选作分子，排除拒绝后的纠正 token 或整窗通过时额外产生的目标 token。至多 34B 的主要设置使用 RTX 3090，70B 主实验使用四张 A800 80GB 卡，草稿与目标分别占一张和三张。附录 70B 控制实验另用一张草稿加八张目标 RTX 3090，不能与四张 A800 的主结果混用。</p>
+<figure><img alt="Table 1 七个配对在三任务中的端到端速度" loading="lazy" src="../assets/images/opqspec-draft-quantization/4.jpg"/></figure>
+<p>Table 1 以模型家族和草稿到目标的参数规模构成列，按任务分块看 Lookahead、Ouroboros、PEARL 与 OPQSpec。HumanEval 上最高的 6.06 倍对应 CodeLlama 7B→34B 的格子，同行 PEARL 为 3.04 倍，Ouroboros 为 3.13 倍。在另一个 7B→70B CodeLlama 配对，HumanEval 是 3.78 倍，低于 34B 配置；因此目标越大就越好并非实测规律。GSM8K 与 MT-Bench 的峰值分别是 CodeLlama 7B→70B 的 5.32 倍和 4.76 倍，三项峰值都应绑定模型与任务。Vicuna 7B→13B 在 MT-Bench 中 Lookahead 和 Ouroboros 为 .78、.80 倍，证明候选方法可以比自回归慢；此处 OPQSpec 为 2.70 倍而 PEARL 为 1.55 倍。同任务最高并不能说明额外资源开销可忽略，因为目标分片、草稿专卡和算法组合都可能变更。对比 6.06 倍与 Table 16 的单位 GPU 改善，必须同时看分母、硬件和任务，不能把前者放进容量预算当作卡量压缩比。</p>
+<p>另一组对比 Table 3 把 Llama-3-8B 的目标精度明确列出。QSpec 目标参数为 W4A16，QuantSpec 对目标 KV 采用 INT8，OPQSpec 为 FP16 目标。GSM8K 的三项速度分别为 2.73、.71、3.29 倍，HumanEval 为 2.76、.71、3.00 倍。MT-Bench 上 QSpec 的 2.96 倍高于 OPQSpec 的 2.54 倍，但其星号限定首轮。三套方案对齐的是某个任务与模型规模的报告段，保存的目标分布与回合范围未完全匹配。要验证低比特草稿是否独立带来收益，应看下面固定引擎、精度和流水的控制实验。</p>
+<h3 id="section-11">3.2 同引擎量化与适宜比特</h3>
+<figure><img alt="Table 2 固定串行窗口的草稿量化对照" loading="lazy" src="../assets/images/opqspec-draft-quantization/5.jpg"/></figure>
+<p>Table 2 选 Llama-2-7B→13B 且固定串行提案窗 <span class="math-inline">$\gamma=6$</span>。EXL2 后端的四比特基线与论文版本的草稿速度同为 4.96 倍；MAT 从 3.01 升到 3.16，端到端则从自回归的 2.67 升到 2.87 倍。三比特两者草稿倍率同为 5.47，MAT 只从 2.77 升到 2.83，系统速度由 2.70 到 2.89 倍。这里两组端到端差异与接受改进同时出现，隔开了跨后端性能这一主要干扰。SmoothQuant 的 MAT 为 3.25，比四比特 OPQSpec 的 3.16 还高，但草稿速度为 2.37 倍，端到端仅 1.55 倍。用这些对照可读出两种常见钳制。首先，接受率最好的格式可能读取更多权重。其次，更快的草稿若经常让目标重验，也很难提高整体产出。跨 vLLM 与 EXL2 的行包含核实现差异，适合看部署选择，不宜作为单个重构元素的独立因果解释。本文最干净的论据只来自处在相同引擎与比特档下的两组匹配行。</p>
+<figure><img alt="Table 5 三比特草稿目标的分项消融" loading="lazy" src="../assets/images/opqspec-draft-quantization/7.jpg"/></figure>
+<p>Table 5 在 MT-Bench 取窗口 10，列出 13B、70B FP16 目标下从 MSE、单项到双项目标及联合配置的对照。13B 中 MSE 的 MAT 和整窗通过率是 3.51 与 12.88%，默认比重 6:1:3 改为 3.86、17.25%；70B 对应从 3.21、12.63% 到 3.79、16.88%。两个主要指标共同变好给出了短前缀和整窗行为的证据，但不同失败诊断的排序非单调。70B 的纯余弦让软拒绝从 56.12% 到 51.75%，纯 KL 将致命项从 22.50% 到 17.38%，联合版本为 54.38% 和 19.38%，各自弱于其单项最优值。13B 的联合软拒绝 57.12% 也略高于一项双分量的 56.12%。这解释了为何用总接受量选档时不能只挑最小的一列。行内百分比是作者特定的 top-3 和 top-6 诊断，不能和真实用户的任务失败概率直接换算。组合配比来自本文量化校准和任务组，在新目标下需要重新核对预估而不必默认采用最优比例。</p>
+<figure><img alt="Table 6 串行控制查看不同草稿位宽的收益拐点" loading="lazy" src="../assets/images/opqspec-draft-quantization/8.jpg"/></figure>
+<p>Table 6 的主要对照是 HumanEval 上 CodeLlama 7B→13B 从 2、2.5、3 到 4 bpw，速度依次为 .49、.54、2.73、2.51 倍。二比特半还比目标直接生成慢得多，三比特附近突然跨过可用阈值，四比特又略低。若只从读带宽估算，可能错误地给最少存储的配置优先权。这一跃迁符合首次拒绝在更早位置时，草稿和验证固定开销摊不下去的机制。另两组只测三和四比特，CodeLlama 7B→34B 为 4.09 对 3.71，Llama-2 7B→13B 为 2.18 对 1.81，二者也显示三比特更有利。二比特半以下只在第一组可见，不足以推断所有任务都有同一个失效阈值。表中没有匹配的质量曲线和其他批量设定，因此复测应同时保存草稿吞吐、首拒分布、目标验证次数及输出 token 数，在同一型号卡上找位宽窗口。幅值敏感度低的文本 token 与方案约束 token 的量化反应可能不同，业务回放仍必需。</p>
+<figure><img alt="Figure 4 Llama-2-7B 草稿单测吞吐" loading="lazy" src="../assets/images/opqspec-draft-quantization/9.jpg"/></figure>
+<p>Figure 4 只计草稿单独执行，纵轴 tokens/s。FP16 草稿 32.1，Auto-AWQ W4A16 在 vLLM 是 109.4，SpecMQuant 使用 Marlin 为 119.3，OPQSpec 的 EXL2 四和三比特为 138.4 与 162.0。三比特方案在这个图最快，却无法推翻串行极低位宽的失败；这里只看每个草稿前向的产量，没有计算目标的验证、通信与回滚。作者对照了几套核及量化格式，数值表示成套草稿部署的表现。不能把 162.0 与 32.1 相除后就写进同任务端到端成本，也不能把与 Marlin 的差全归于本文的离群代理。复测时记录每套包在同一令牌窗口的核命中、实际模型体积、量化组大小和解包负载，能解释某一编码为何省存储却在其他硬件上吞吐达不到。与 Table 2 对读时还应保留不同计时小实验的配置名，避免把近似相同的位宽视为跨实验完全同一分母。</p>
+<h3 id="section-12">3.3 草稿匹配与流水调度</h3>
+<figure><img alt="Table 4 分别启用量化和并行验证" loading="lazy" src="../assets/images/opqspec-draft-quantization/6.jpg"/></figure>
+<p>Table 4 将只压缩草稿的 Q-only、使用未量化草稿流水的 P-only、以及同时开启的 Full 分列，Ouroboros 独立作为参考。以 CodeLlama 7B→34B 为例，4.09 与 3.04 都具备收益，结合后 6.06。Vicuna 7B→13B 同行依次为 1.80、1.54、2.92，Ouroboros 1.24。这五个在 HumanEval 的配对上 Q-only 均大于 P-only，说明该实验中靠更快的草稿已经能减少某些关键路径。但是两个比例都以目标自回归为共同起点，组合数值并不等于将每一列相乘，也不是独立流量下的两项效应求和。组合时草稿速度会改变目标设备能否及时拿到块，预验证的工作又依赖实际接受长度，二者相互影响。若要做纯调度归因，应使用不改草稿的对照，而此表适合回答两条技术路径能否互补。不同任务和设备拓扑可能把较慢一方换成草稿，因此完整系统测试还要覆盖负载结构。</p>
+<figure><img alt="Table 8 固定 PEARL 和固定 OPQSpec 草稿的 70B 对照" loading="lazy" src="../assets/images/opqspec-draft-quantization/10.jpg"/></figure>
+<p>Table 8 以三比特 Llama-2-7B 与 FP16 70B 目标为例，先保持 PEARL，让 EXL2 基线改成 OPQSpec 权重，平均 MAT 由 5.76 到 6.48，平均端到端相对自回归从 3.10 到 3.45 倍。之后固定 OPQSpec 草稿，换短窗 PV4，MAT 仅从 6.48 到 6.47，平均速度提高到 3.76 倍。若算比例，第一段平均速度约提高 11.3%，第二段约 9.0%；第一段 MAT 提高 12.5%，第二段没有增益。三任务同方向，但幅度各异。HumanEval 第一阶段 1.74 到 2.52，第二阶段至 2.81，也提醒平均数由任务混合决定。相似的 13B 固定 PEARL 控制 Table 7 有 5.05 到 5.35 的 MAT，主结果所用配置与另一附录 70B 测试的首问、卡数、输出上限均不相同。两阶段证据可分别说明量化影响接受与调度影响时长，不能据此给每个线上请求固定的收益拆分。</p>
+<figure><img alt="Table 15 三比特固定草稿的 PV3 调度复测" loading="lazy" src="../assets/images/opqspec-draft-quantization/11.jpg"/></figure>
+<p>Table 15 固定三比特草稿和 13B FP16 目标，两套调度在 16 个 MT-Bench 首问、批量一、窗口 19 及每问 256 输出 token 的约束下比较，合计三次进程重启每配置 12,288 个输出。PEARL 的 MAT 4.405，PV3 为 4.431，输出速度 28.012→34.560 tokens/s，目标调用 3968→3265。按重启级对数比统计的 95% 区间是 +18.7% 到 +28.1%。额外未计时的八类问答跟踪里，拒绝后废弃的后缀位置由 1719 到 970，下降 43.6%，与缩短验证启动等待相符。跟踪数字不是吞吐样本的分解，可支持减少错算的方向判断。作者计时纳入预填充、解码、通信、同步和回滚，模型加载、分词、暖机和跟踪不计。这让配对结果比只看核时间更接近一个完整请求，但固定批量和串接拓扑尚无法说明压力期的尾延迟。</p>
+<p>9 张 RTX 3090 上单独的 70B 附录 Table 17 在 80 个 MT-Bench 首问使用更长的 1024 输出 token 上限。固定 OPQSpec 权重、把 PEARL 换 PV4，16.320 增至 19.204 tokens/s，约 +17.7%，问句 bootstrap 95% 区间 +16.1% 到 +19.2%。加 PQD 和 PV4 的组合对 EXL2/PEARL 是 19.600 对 16.083，约 +21.9%。这套硬件与 Table 8 的平均任务、主实验卡数、分母都不同。为什么两处都能看到调度收益，可以用同一权重量化后小窗启动改变验证收益来解释，数值分别报告才有意义。</p>
+<h3 id="section-13">3.4 资源口径、保真和扩展</h3>
+<figure><img alt="Table 16 四比特方案相对两个目标卡的资源归一" loading="lazy" src="../assets/images/opqspec-draft-quantization/12.jpg"/></figure>
+<p>Table 16 给了两个读法。目标自回归只占两张 RTX 3090，投机配置增加一张独立草稿卡。总吞吐倍率 1.598 等于整套系统快约 59.8%。将两边按实际参与的 GPU 数归一，计算 <span class="math-inline">$1.598\times 2/3\approx1.065$</span>，单位卡效率仅增约 6.5%，三次重启得到的 95% 区间 5.5% 到 7.5%。这个分母比单请求速度更接近固定预算下的容量决策。如果草稿与其他服务共享显存或改变目标并行度，真实 GPU 时间和可调度容量还需要另算。表的对照是 4 bpw 加 PV3 和该组本地 AR，不能将三个关键实验的独立结果互相替换。单请求加速在低延迟重要时仍有价值，资源归一是在回答完全不同的预算利用问题。若服务需要同样的 TPOT 又要降低 TTFT，最好分别做不同并发下的压力曲线，确定目标卡在工作时是否真的能稳定收到草稿。</p>
+<p>精确算术校验和真实任务分数也需分界。Table 9 的 Llama-2-13B 在 GSM8K 为 .32→.34，HumanEval pass@1 为 18.90%→19.51%；Llama-3-8B 对应 .74→.74 和 55.49%→54.88%。因此表格支持两套简单任务成绩接近，也呈现了有限精度或采样策略下不完全相同的分数。作者的理论给定的是每次承诺所使用的目标概率和精确校正，其适用假设比“所有实现均逐 token 一样”明确得多。Table 10 的独立尺度实验里 MAT 为 4.78、4.98、5.10，分别是 EXL2、OPQSpec、OPQSpec 加 PQD，三行固定 PEARL。EAGLE-3 在 FP16 Llama-3.1-8B 的 MT-Bench 首问报告与各自匹配 FP16 控制相比 +10.1% 和 +11.4%。Qwen3.8-27B 的 EAGLE-4 +11.4% 是与官方默认配置的服务器对照，附录另给通信设定固定的版本。学习式草稿和独立小模型的权重、核、草稿策略都不同，不应直接把这些百分比与主表中的倍数拼接。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 可迁移判断</h3>
+<p>该工作最有说服力的证据是把候选表达和执行顺序拆开。Table 2 提供同一引擎、精度与串行验证窗的组合，让加速可落到接受长度变化。Table 8、Table 15 则给同权重调度对照，显示预验证可在 MAT 接近的情况下减少等待和废弃工作。给推荐解释或生成式语义 ID 接入草稿时，可按业务字段而非整个序列汇总首拒位置。格式固定的字段可能让长串标点和 JSON 标签积累大量接受 token，却掩盖实体键、物品 ID 与有歧义条件的错误。需要同时保留用户任务的真实输出长度，才能估计一次提交多个提议对请求级 P95 的边际价值。正如 Table 16 所示，一张额外草稿卡带来的总吞吐变化与单位设备变化相距很大，比较部署时至少要同时拿到两种视角。</p>
+<p>如果训练与服务用同一套推荐生成契约，还可以做相同前缀的离线定位。先按真实排序结果保留一批目标输出作为参照，再保存同批用户请求上每个字段的草稿首拒点与被废弃提案位置。若问题集中在物品长尾，则增加通用词表的接受率未必能降低目标调用；若目标拒绝主要由模板结束标记或分隔符的概率抖动触发，相对轻量的领域校准可能更有效。论文没有报告该迁移，因此这些试验应保持目标模型、上下文与温度固定，并记录哪些请求实际触发了草稿方法。即使加速请求变快，最终成本还取决于占全量比重和目标卡所占用时间。</p>
+<h3 id="section-16">4.2 四个使用限制</h3>
+<ol>
+<li>子层评分依赖 WikiText-2 激活与配对目标的已测接受长度，换成强结构化、短词表或中文使用时，目标局部分歧分布可能移动。必须重新验证量化里的高响应与实际首拒是否相关。</li>
+<li>峰值倍率在指定任务和模型组合出现，不同表同时使用 RTX 3090 与 A800，目标分片数量不同。固定批量一的结果无法推导线上高并发及混合进出序列的吞吐、等待或显存变化。</li>
+<li>对概率保真的论证以实际使用的 <span class="math-inline">$p$</span> 为准。目标自身量化后的输出分布可能改变。硬件舍入、并行归约与随机种子也会让实现偏离逐 token 匹配，使小规模任务近似结果不能代替完整的逐请求对账。</li>
+<li>4、3、2 比特间的盈亏点与解包核、组格式、网络同步、设备冗余都有关。少数控制实验有重复进程和区间，依旧缺少跨到达分布、批处理策略及业务成本约束的系统测量。</li>
+</ol>
+<h3 id="section-17">4.3 三项复现检查</h3>
+<ol>
+<li>先复测 Table 2 的两个位宽，用固定 EXL2、目标精度和窗口，额外记录每个前缀的真实接受率及废弃 token 数。这样能准确区分低比特模型在局部失配和读带宽方面的利弊。</li>
+<li>再对已经量化的同一草稿比较 PEARL、PV3 和 PV4。记录通信、同时在飞 token、首次拒绝后的 KV 回滚和目标调用数，并从真实任务的首问、多轮、长输出分别抽样，检查平均长度选出的窗口是否稳健。</li>
+<li>业务压测应把目标专卡、草稿专卡和实际 GPU 活动时间合在同一计算里，按并发、请求分布与长度分层统计 TTFT、TPOT、末尾延迟和单位卡吞吐。相同吞吐下也要抽查结构化输出关键字段的一致性，确认优化保住了真正要服务的生成行为。另外保留量化校准集、窗口校准集与上线回放的版本记录，避免用测试流量反复选窗后仍把同一批请求当作独立验证。对于候选首位有近似平局的层，单列贪心翻转比例比只报告全 token 一致率更便于排查。</li>
+</ol></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

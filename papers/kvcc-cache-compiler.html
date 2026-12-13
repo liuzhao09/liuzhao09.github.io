@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>KVCC 把 KV 缓存算法编译进推理引擎 | liuzhao09</title>
+<meta content="将 KV 语义低开销集成到 vLLM/SGLang，区分手写匹配和首次集成吞吐收益" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / kvcc-cache-compiler</p><h1 class="paper-title">KVCC 把 KV 缓存算法编译进推理引擎</h1><p class="paper-dek">将 KV 语义低开销集成到 vLLM/SGLang，区分手写匹配和首次集成吞吐收益</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">KV缓存</span><span class="tag">推理引擎</span><span class="tag">2026-12-14</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>University of Chicago</dd></div><div><dt>记录日期</dt><dd>2026-12-14</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 为什么缓存优化会跨模块</a>
+<a class="toc-l2" href="#section-3">1.2 集成负担怎样留下可观测证据</a>
+<a class="toc-l2" href="#section-4">1.3 论文要验证的分工</a>
+<a class="toc-l1" href="#section-5">2. 方法</a>
+<a class="toc-l2" href="#section-6">2.1 DSL 与操作分解</a>
+<a class="toc-l2" href="#section-7">2.2 编译阶段与 SnapKV 路径</a>
+<a class="toc-l2" href="#section-8">2.3 运行时与页级回收</a>
+<a class="toc-l2" href="#section-9">2.4 执行与数据优化</a>
+<a class="toc-l1" href="#section-10">3. 实验结果</a>
+<a class="toc-l2" href="#section-11">3.1 实验负载与适配成本</a>
+<a class="toc-l2" href="#section-12">3.2 手写对照、首次集成与调度机制</a>
+<a class="toc-l2" href="#section-13">3.3 编译优化、附加显存和跨架构检验</a>
+<a class="toc-l1" href="#section-14">4. 总结</a>
+<a class="toc-l2" href="#section-15">4.1 读完之后的判断</a>
+<a class="toc-l2" href="#section-16">4.2 局限与后续跟进</a></nav><article class="article markdown-body"><h1>KVCC 把 KV 缓存算法编译进推理引擎</h1>
+<p>Yuyang Huang、Yuhan Liu、Rui Zhang、Junchen Jiang 研究如何在 vLLM 和 SGLang 上使用同一份 KV 缓存优化描述。第一作者主机构为芝加哥大学，合作者另有加州大学圣克鲁兹分校与 Tensormesh。论文在 2026 年 12 月 10 日提交，进入美东 12 月 11 日公开批次。附录给出编译安排和算法程序，独立完整实现本轮未核验。 <a href="https://arxiv.org/abs/2612.16243">原论文</a></p>
+<p><strong style="color:#c2410c">改变 KV 缓存的形状、数据类型或内容可以在研究原型中显著改善推理吞吐与延迟，这些方法却很少进入生产推理引擎。研究人员要重写依赖引擎内部结构的实现，每种优化也会往引擎增加逻辑，给维护和运行效率带来代价。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 为什么缓存优化会跨模块</h3>
+<p>解码模型每看到一个新 token，就要把它在各注意力层上的键和值写入缓存。下一步查询向量参考前面的键和值，从而避免重复跑历史 token 的完整前向。KV 缓存省计算，却用显存承载序列长度、并发数和模型内部结构的乘积。长输入过程已经写入大量历史，长输出会继续增长，服务还希望在请求结束后留住热点前缀供新请求使用。三类生命周期叠加时，峰值显存配额不只取决于一个请求的最大上下文，也取决于前缀共享范围、长度分布、最大并行序列数以及哪些请求被迫等待或抢占。一个只测单次生成的压缩实验很难直接回答这些服务问题。</p>
+<p>论文讨论的容量关系可以从缓存元素计数写出近似式。它用于理解引言中的容量压力，属于笔记转写。</p>
+<div class="math-display">$$
+M_{\mathrm{KV}}\approx 2NLHDs .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$N$</span> 是物理存活的 token 数，<span class="math-inline">$L$</span> 是持有注意力 KV 的层数，<span class="math-inline">$H$</span> 是每层 KV 头数，<span class="math-inline">$D$</span> 是每头的向量长度，<span class="math-inline">$s$</span> 是每元素存储字节数，系数二对应键和值。不同请求共享物理前缀时，不能把所有逻辑长度无条件累加成 <span class="math-inline">$N$</span>。式子也忽略分页碎片、量化比例与零点、对齐和辅助工作区。四比特量化主要改变 <span class="math-inline">$s$</span>，驱逐主要改变 <span class="math-inline">$N$</span>，注意力稀疏主要减少当步访问的子集，仍保留完整 KV 的稀疏算法甚至不改变驻留显存。用同一个「缓存压缩比」解释四者会遮蔽真实机制。对于混合架构，<span class="math-inline">$L$</span> 应以实际存储注意力 KV 的层数计算，线性注意力状态另计。</p>
+<p>降低字节最直接的手段是低比特编码。它对 KV 读取和存储布局提出要求，计算时可能反量化或需要对接融合低比特内核。另一类方法选择保留更重要的 token，经常按层和头各自决定，希望减少以后扫描。一些方法借用其他请求保存的非前缀段，这涉及拼接位置、注意力边界和重新计算部分上下文。还有一些方法保持原数据，专门缩小本步注意力读取范围。KVCC 选择这些工作共同讨论，原因是它们都以缓存为载体，却在不同阶段读写不同状态。依赖场景的几个局部动作足够描述许多现有方法，单个算法实现往往同时触及多个模块。</p>
+<p>引擎对缓存通常按页或块管理，注意力核读取的位置由页表和实际索引共同决定。若历史第一个头舍弃位置二，第二个头还使用它，简单把第一头的 mask 清空并不能把物理块还回池。又如不同请求都共享提示词前缀，一个请求根据其后续聊天内容驱逐旧 token，不能由此改变另一个请求的可见历史。即使压缩后的本地张量是正确的，若调度器没有接到新布局、前缀缓存误认物理身份或者仍按旧索引读新数据，服务可出现额外重算、输出偏差或无效页泄漏。注意力、调度、前缀识别和缓存的协作决定系统收益和正确性。</p>
+<figure><img alt="Figure 1：手写分支和经由 KVCC 的接入" loading="lazy" src="../assets/images/kvcc-cache-compiler/1.jpg"/></figure>
+<p>Figure 1 左边给五种已有方法画出到上游引擎的不同手写路径，TurboQuant 3,713 行、SAW-INT4 2,848 行、R-KV 3,603 行、TriAttention 8,838 行，Random Attention 8,920 行。右侧同一组方法先通过小规模声明定义，底部才由 KVCC 使用引擎的扩展接口运行。纵向箭头表达职责转移。左边每个算法的接入都要重新处理内核、缓存管理和调度边界，右边统一的插件部分共同承担这些责任。17 行 TurboQuant 或 14 行 TriAttention 只评价方法描述新增代码，底层计算核、DSL 编译和引擎适配仍需要实现。图里的代码体量也不是延迟或吞吐证据，短代码可被降低成昂贵的图，尤其是每步打分或物化完整张量的时候。图中 forks 与 PR 分支处于引擎实现上方，说明现实采用依赖不同版本分支。比较生产收益时，要同时问哪一个运行版本承接了请求、原始缓存能力是否开启、相同方法和原有完整 KV 分别使用什么基线。这个区分也能解释论文为何单独报告了源文件变更和实际运行数据。</p>
+<h3 id="section-3">1.2 集成负担怎样留下可观测证据</h3>
+<p>作者检查 vLLM 与 SGLang 在 2024 年 11 月到 2026 年 5 月期间公开的 PR，先按缓存、量化、驱逐、稀疏和复用关键词过滤，再排除单纯修复、加测试、文档和移植原有算法等情况。Appendix A 的样本最终给出 50 个新增优化 PR，其中 8 个合并，30 个触及三个或更多核心模块。vLLM 观察到 23 个，合并 4 个。SGLang 观察到 27 个，合并 4 个。这从工程角度说明接口跨度确实普遍存在。PR 留下了作者选择公开提交与维护者参与的信息，不能把这 8/50 当成所有未公开尝试的接受概率，也无法从统计中分离功能偏好、项目版本、主动撤回与性能回归各自的影响。论文又观察到一些方法通过官方 fork 运行，能绕过上游合并，但后续版本更新依然需要作者持续适配。</p>
+<p>理解这种成本也需要看上线配置的正常路径。独立 fork 若为减少接入工作关闭 CUDA Graph，可能会在每个 token 上增加内核启动时间。禁用前缀缓存会增加重复长输入的 prefill，影响吞吐和首 token 延迟。按上下文上限为每请求分配辅助张量，会提前耗掉原本可用于 KV 池的显存。论文把这些开销看成引擎迁移中的实际变量。实现算法原型证明哪一组存储向量可以近似表示原缓存，进入运行引擎需要证明在指定计算精度、相同输入与生命周期管理下，这组向量确实被读到，所腾出的空间能真正接住其他请求。两层证据都成立，容量压缩才可能转成吞吐收益。</p>
+<h3 id="section-4">1.3 论文要验证的分工</h3>
+<p>工作提出让方法作者描述缓存接受的输入、选择计算及返回视图，由编译器推断必须跨阶段记录的状态，运行时通过已存在的插件接口实现对应动作。核心假设有两个。第一，虽然各种方法压缩的对象不同，操作可以复用成少量映射、归约、选择以及模型前向。第二，每个状态读写可局部归属到某个引擎模块，方法在逻辑上跨模块也不需要为每一种组合新写一份引擎代码。运行时必须把这些原子动作串成对应的服务阶段，保留正常调度器与物理页管理。只证明接口可用仍会留下性能问题，所以论文为编译后的融合、周期消冗和缓冲区规划都设计了单独测量。</p>
+<p>研究与推荐、搜索中的生成式模块有可比场景。查询理解和重排解释常共享长系统提示或用户上下文，跨请求存活的前缀决定输入重算有多少。某些请求输出很短，复用带来的主要价值在对长上下文的首次处理。多轮代理或生成式画像则可能把输出阶段拉长，token 之间的存取和工作区会持续占据显存。同一个服务部署中，热用户和长尾用户的数据权限、提示版本和权重版本往往不同。要把 KV 共享看成数据契约的一部分，先区分可以跨请求复用的物理块与请求私有的编辑范围，再比较性能。KVCC 的研究有价值的地方是把此边界具体化到程序阶段、索引、页池和实际请求调度。</p>
+<h2 id="section-5">2. 方法</h2>
+<h3 id="section-6">2.1 DSL 与操作分解</h3>
+<p>KVCC 的输入是一段嵌入 Python 的函数。它把某个请求的缓存表示成 <span class="math-inline">$KVView$</span>，作者可按层、头、token 与通道做张量操作，不需要使用底层显存地址。视图在接口上看起来像一个连续的张量，运行时负责将逻辑 token 映回真实分页位置。<span class="math-inline">$QWindow$</span> 表示最近若干 token 的查询向量，<span class="math-inline">$Evidence$</span> 表示由归约产生的打分，<span class="math-inline">$Selection$</span> 表示返回的逻辑位置。方法可以在缓存某一维应用计算、按选中位置 gather、为不同域做 top-k，或调用得分后归约的原语。基础计算也包含模型 forward 的复用，所以 CacheBlend 的重算仍保留该引擎自己的模型执行。编译器展开标准库的语义，依赖的是框架认得的这些值与访问域。</p>
+<figure><img alt="Table 1：四类方法使用的阶段与计算原语" loading="lazy" src="../assets/images/kvcc-cache-compiler/2.jpg"/></figure>
+<p>Table 1 横向的 Stage、Map、Reduction、Indexing 分别记录执行位置和三组计算类型。QuaRot 横跨 write 与 attend，编码后的缓存进入注意力读路径，表中这行不需要个别 token 的索引筛选。KIVI 在 post-forward 汇总并量化，若要分开保留精度较高的尾部，索引选择就变得有用。SnapKV 需要在 attend 捕获调用可见的查询向量，post-forward 聚合和选取旧 token。CacheBlend 的复用准备发生在 pre-prefill，已有 KV 要赶在本轮模型实际处理上下文之前变得可用。三组打勾观察的是计算操作类别，框内没有倍数、没有报告这几种方法可获得同样的质量或缓存预算。算法之间相似的是算子形状，例如多个方法最后调用 top-k。它们对待稀有 token、采样轨迹和块拼接的语义差异仍由各自函数表达。把这一点具体化，可以理解为什么同一个标准库的索引实现仍必须接收明确的域及映射，不能默认在头之间共用保留结果。</p>
+<figure><img alt="Figure 2：DSL、编译器、运行时与引擎的连接" loading="lazy" src="../assets/images/kvcc-cache-compiler/3.jpg"/></figure>
+<p>Figure 2 从最上方的 SnapKV、KIVI、TurboQuant、CacheBlend 四个方法进入 Python DSL，每个函数先在前端表达成带类型的缓存程序。中间编译器分别补状态操作、放置生命周期阶段、再做执行与数据优化。编译结果是每个阶段各一组中间表示，运行时需要 executor、方法私有状态和引擎扩展三部分。执行器负责按顺序调用一组操作，私有状态把跨阶段证据送到消费者，扩展接口在 vLLM 或 SGLang 的真实阶段上接收入口。最下层的两个引擎仍使用各自的模型与高效内核。图中的横向接口强调每个引擎只需实现一次基本动作，作者算法函数与引擎内部实现分别迭代。它同时划出支持边界。新增方法需能拆成现有原语或注册扩展，外部插件得得到足够的入口和状态访问权，换一个没有等效 hook 的后端时这条映射仍要做。因此不修改引擎源码是一种实现路径，测试也需要验证扩展版本在实际 worker 中已注册并被命中。方法的声明本身不能证明运行时已经消费该程序。</p>
+<h3 id="section-7">2.2 编译阶段与 SnapKV 路径</h3>
+<p>面对一段声明函数，编译器先把帮助函数降低为原语，同时按值类型推导隐式的状态读写。声明最近查询窗口意味着保存和随后读取 Q。方法访问缓存内容意味着加载键和值。返回一个修改后的视图意味着更新数据及提交 manifest，从而让下一轮注意力和 allocator 共享新布局。缓存池中已有其他请求的数据需要执行匹配，适用于非前缀复用。manifest 的实际作用是描述每请求、层和头的位置及表示格式，调度器可据此安全释放已无读者的块。方法代码不用为每一个算法硬编码完整状态机。</p>
+<p><strong>编译的约束是某些值仅在固定阶段可见。</strong>引擎在 attend 计算完可能丢弃查询向量，捕获必须放在该阶段。要依靠全部层的查询向量评分，post-forward 才有完整输入。附录给出三步放置规则。先把受状态生命周期约束的操作固定，再沿依赖向前寻找最早全输入可用的阶段。最后逆序安排尚未定位的操作，尽量贴近首次消费者。一些依赖本阶段视图的简单 load 可以晚到真正使用时才执行，从而避免张量跨阶段存活。若某操作关系到提交的返回视图，还需要在允许提交 manifest 的阶段发布，完成新的逻辑前缀身份。量化例子中写阶段可直接为全部新 token 编码，部分覆盖或要查看后续证据的方法则另行安排。这里的位置语义随算法变动，不能只按函数代码从上到下执行。</p>
+<figure><img alt="Figure 3：SnapKV 声明式描述与两个编译入口" loading="lazy" src="../assets/images/kvcc-cache-compiler/4.jpg"/></figure>
+<p>Figure 3 左侧写出一个查询窗口、注意力聚合与选择远端 token 的链条，右侧分成 attend 和 post-forward。蓝框一表明编译器把隐式查询窗口转成记录及读取，读到的是前向已捕获的 Q，而非从 cache 里重新计算查询。蓝框二在原来聚合的地方改写为 load、gather、score_reduce 与滑窗 max 归约。橙框三把 top-k 放在 post-forward，因为其输入分数依赖已经聚合的早期键和查询。示例窗口宽 32，最旧侧选择 1,024 个高分位置，七宽平滑会让某个高分点的附近也保留影响。表面上只有少数帮助函数，但运行需要知道何时记录，何时读取，分数究竟如何跨头聚合以及新视图该何时由系统看见。该图给出的是片段，省略号处还需拼接保留的最新窗口与完成状态提交。若把图中的 top-k 直接当作每请求整个最后长度，会漏掉尾窗；若把数字 1,024 和附录预算表逐项等同，也需要先查接口采用的是总预算还是远端候选预算。</p>
+<p>可将该示例中从查询记录到旧 token 得分的关系写成如下结构。</p>
+<div class="math-display">$$
+A_h=\operatorname{attn\_mass}_h(Q_{n-W:n},K_{:n-W}) .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$n$</span> 表示当前 token 总长，<span class="math-inline">$W$</span> 是记录的最近查询窗口长度，<span class="math-inline">$Q$</span> 与 <span class="math-inline">$K$</span> 是查询和键，<span class="math-inline">$h$</span> 是 KV 头上的选择域，<span class="math-inline">$A_h$</span> 是旧域里每个 token 的注意力证据。<span class="math-inline">$\operatorname{attn\_mass}$</span> 概括论文帮助函数及其降低后的得分、头内加和与按需求归约。最新窗口从旧域排除，减少短期必要状态被较远 token 竞争掉的可能。具体实现会从引擎注意力阶段保存查询与归一化所需状态，避免替换这一窗口的原始注意力计算。</p>
+<div class="math-display">$$
+S_h=\operatorname{TopK}_{B}\!\left(\operatorname{MaxPool}_{7}(A_h)\right)\cup\{n-W,\ldots,n-1\}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$S_h$</span> 是头 <span class="math-inline">$h$</span> 的逻辑保留集合，<span class="math-inline">$\operatorname{MaxPool}_7$</span> 代表图三的七宽池化，<span class="math-inline">$B$</span> 是示例的远端 top-k 预算，最近窗口的 token 直接并入。汇集的仍是逻辑索引，后面需要搬移真实 KV 和随索引重排的方法状态。上下文未超过窗口、预算超过旧域或各头保留位置不同时，都要求用相同的逻辑域规则处理算法阶段。写成集合展示的是示例机制，不预设每头索引相同，也不把近似注意力得分直接解释为 token 的因果重要性。</p>
+<h3 id="section-8">2.3 运行时与页级回收</h3>
+<p>运行时将每阶段 IR 中的抽象操作交给对应引擎实现。执行器按请求维护虚拟位置到真实 token 地址的映射，方法私有管理器沿前向保存查询、累计分数与保留索引。整理缓存后，类如按位置累计的分数必须按同一重排更新，否则后续周期会把旧分数套给别的 token。vLLM 的 KV connector 与 attention backend 分别提供相关执行点。SGLang 组合 worker hook、注意力后端和 KV pool。两者即使拥有相似的程序阶段，状态具体放在不同模块，方法一致性依靠各适配器按契约实现。CUDA Graph 的 write 与 attend 入口要允许 replay 使用稳定地址，动态评分与布局的更换由图所处阶段边界管理。应用时可以按 trace 核查是否仍在 Graph 路径，避免将退回 eager 的延迟当成算法成本。</p>
+<figure><img alt="Figure 4：按头压紧后归还空的物理块" loading="lazy" src="../assets/images/kvcc-cache-compiler/5.jpg"/></figure>
+<p>Figure 4 左边三个块分布着两个头的不同活跃 token，单个块只要在任一头还有活跃位就不能整体返还。压紧之后，两个头各自把保留项挪到请求末端的一段窗口，图的右边空出前两个块，才可真正交还缓存池。上方的 returned to the pool 对应 allocator 可以再分配的资源，下方 first token 与 last token 表示请求中的物理窗口方向。视觉上活跃颜色变化的是位置，保留的逻辑身份不能跟着换掉。前向对同一历史索引的读取需要发现重排后的地址、正确的量化布局和位置语义。若不同层不同头保留数量相差很大，窗口由最长那一头的活跃量支配，其他头仍可能有空槽。将平均保留比例直接乘过去会高估全局释放量。<strong>压紧有自己的搬运成本</strong>，特别在更新频率较高时，觅得可复用页、搬移写入和重新公布 manifest 都要进入端到端对照。图给出单请求示意，无法据图推导某个任务实际释放了几成显存。</p>
+<div class="math-display">$$
+B_{\mathrm{live}}\ \gtrsim\ \left\lceil\frac{\max_h n_h}{P}\right\rceil .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$n_h$</span> 是头 <span class="math-inline">$h$</span> 活跃位置数，<span class="math-inline">$P$</span> 是每块 token 槽数，<span class="math-inline">$B_{\mathrm{live}}$</span> 是在此共用分块布局中需要保留的块数下界。对需要从同一物理窗口承载所有头的示意布局，至少覆盖最长那个头。取整只解释整页限制，未计末尾对齐、引擎保留区、不同层的聚合或分块换址的备份。系统收益应直接观察可用页归还量和池中可同时运行的请求，而不把此近似推及多种不同的 allocator。</p>
+<p>缓存身份另有跨请求边界。原生前缀缓存通常假设已经记录的 K 和 V 生命周期内不被同一内容的另一个请求任意改动。KVCC 通过方法返回视图推断未被私有改写的边界，使边界前维持正常共享，边界后的请求相关修改留在其私有缓存。这个机制同时保护语义和复用率。把整条请求一律标成不可共享会使强重复流量重算，把私有部分错误标记共享又会扭曲后续解码。实际工程测试要构造相同 token 前缀却有不同后续历史的两条请求，检查启用复用与禁用复用的输出关系，再看真实命中槽位与物理页。方法状态缓冲区在引擎定 KV 池规模前预先计入显存，以免超额分配。论文进一步从每方法最大预算推导规划上界，只保存查询和归一化量，在评分时短暂计算注意力，而不需要长久保存随上下文线性扩大的逐 token 得分历史。</p>
+<h3 id="section-9">2.4 执行与数据优化</h3>
+<p>编译器把小操作合并，减少临时张量和单步内核启动。例如在同一个内核里边打分边做选择，使完整分数矩阵不必写到 HBM。跨层和跨活跃请求可合并执行同种算子。CacheBlend 可把两个顺序前向变为更大输入上的一次既有模型前向。代数改写则改算子的执行域。若单个 key 用逐 token 的缩放和偏移表示，先在低位代码上聚合，再恢复该点积，可避免为每个向量通道构造完整精度 key。</p>
+<div class="math-display">$$
+q\cdot(sc+z\mathbf 1)=s(q\cdot c)+z\sum_i q_i .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$q$</span> 是查询向量，<span class="math-inline">$c$</span> 是低位代码，<span class="math-inline">$s$</span> 和 <span class="math-inline">$z$</span> 是这个 key 所对应的缩放和偏移，<span class="math-inline">$\mathbf 1$</span> 是与 key 同长的全一向量，<span class="math-inline">$q_i$</span> 是查询的第 <span class="math-inline">$i$</span> 个通道。在相同逐 token 缩放条件下，左侧逐通道反量化再点积，右侧聚合之后才应用缩放和修正。若量化按通道段使用不同的参数，就要对相同参数域分别累加；浮点实现中加法次序可能改变舍入，性能测试不代表 bitwise 相等。</p>
+<p>另一项是按周期移除无用记录与评分。TOVA 若每第 <span class="math-inline">$T$</span> 步只用该步查询做驱逐，就可略过其余 <span class="math-inline">$T-1$</span> 步的同类状态。这个决定来源是数据依赖，而非看到访问较少就丢掉可能会被读到的数据。若算法需要跨步累积或最近若干次的注意力，提前略过记录将改变递推。最后论文在模型装载时针对硬件、布局和模型尺寸短时试跑可适用的内核，保存最快实现。该计时成本不在每个请求中重复，硬件、批形状和版本变化仍要重新判断最佳核。上述处理作用在服务执行，未涉及模型训练。近似缓存算法的质量来自相应策略选择和预算，执行层优化应维持同策略下的语义，二者需要分开做正确性测试。</p>
+<h2 id="section-10">3. 实验结果</h2>
+<h3 id="section-11">3.1 实验负载与适配成本</h3>
+<p>实验主体在 141 GB H200 上。Qwen3-8B 是稠密、分组查询注意力的主模型。Qwen3.5-9B 同时含常规注意力与线性注意力，MiniMax-M2.7 是 230B MoE，CacheBlend 的非前缀复用另外使用 Mistral-7B-Instruct-v0.2。LongBench 的四个任务为 NarrativeQA、HotpotQA、TriviaQA 和 QMSum，抽取 128 条输入，平均 16,358 token，每条发送四次，关闭推理模式，温度零，输出最多 1,024 token。MATH-500 是短输入与最长 31,000 token 生成的另一种压力，按模型的推理采样配置运行。MuSiQue 按 512 token 切段，每问题取前六个检索段，共 150 问。按泊松到达扫 QPS 的做法会重现一定随机排队，但数据工作集、提问重复度和生成长度已由论文定义，公共业务 trace 的冷热变化幅度未从这些实验直接获得。</p>
+<p>作者对逐 token 驱逐采用如下预算准则。它让吞吐比较对应于可说明的模型效用约束。</p>
+<div class="math-display">$$
+B^\star=\min\{B:\operatorname{score}(B)\ge 0.97\,\operatorname{score}_{\mathrm{full}}\}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$B$</span> 是作者试验的保留预算，<span class="math-inline">$B^\star$</span> 是满足相对完整 KV 得分阈值的最小预算，<span class="math-inline">$\operatorname{score}$</span> 取 LongBench 的平均分或 MATH-500 的准确率。分母是相同任务的完整 KV，条件不等价于绝对准确率至少 97%，也不要求每个子任务或每条请求逐 token 相同。在 MATH-500 的完整 KV 96.60 下，阈值约为 93.70；在 LongBench 的 50.51 下约为 49.00。预算随模型和数据改变，应保留其选取范围和实际相对偏移。</p>
+<figure><img alt="Table 5：完整 KV 分数、保留预算和相对降幅" loading="lazy" src="../assets/images/kvcc-cache-compiler/13.jpg"/></figure>
+<p>Table 5 有相对独立的两半，第一半是 LongBench，第二半是 MATH-500。左至右依次是策略、数据集、每方法预算、实测分数和相对下降。LongBench 完整 KV 为 50.51，SnapKV 预算 1,024 得 49.19，约相对下降 2.6%，TOVA、Scissorhands、PyramidKV 预算均为 1,536，分别得到 49.42、49.35、49.54。MATH-500 完整 KV 为 96.60，Random Attention 在 2,048 得 94.40，TriAttention 在 3,072 得 94.20，Expected Attention 与 R-KV 均以 4,096 计，分别 94.00 和 94.80。各方法在论文使用的候选预算与任务下跨过阈值，分数之间有高低差别。不能因此直接给生成任务选一个同样的配置，因为最小预算随任务推理长度、被压缩的层数、候选帧以及位置重要性变化。核验其他模型时应该同时保留平均质量、长输出尾部和任务分层，像 Qwen3.5-9B 的混合架构就需要更大预算支持数学长输出。此表的作用是给后面吞吐曲线的每条线标出质量边界，而不是给不同模型的容量折扣作常数外推。</p>
+<figure><img alt="Table 2：已有手写方法与 14 个 KVCC 接入程序" loading="lazy" src="../assets/images/kvcc-cache-compiler/6.jpg"/></figure>
+<p>Table 2 的绝对行数、方法覆盖和引擎文件变更在不同列内。手写区总计 7 项、涉及 59 个引擎文件、20,245 行。KVCC 区 14 项均列两引擎、0 个源文件改动，方法函数合计 282 行。比较比值对已有实现适用，其中 TriAttention 的 8,838 对 14 约为 631 倍。TurboQuant 的 3,713 对 17 约为 218 倍。CacheBlend 的 239 对 11 约为 22 倍，其手写实现是单请求离线原型，在吞吐对照没有等价的并发调度基线。左侧空白的七项也有差别，Quest 有单独的编译语言运行时 Vortex 可比较，普通引擎的手写覆盖列仍为空。读取这张表时应问差值是否同时包含引擎内核和调度 glue code。右侧小函数共享 KVCC 执行器和扩展后端，这些是共同摊销的成本，代码比衡量新增方法代码的密度。对新引擎决策，应额外核查 extension API 有无计划、开发和维护两种成本有无可迁移的分界，以及支持现有手写路径替换时的归档测试。</p>
+<figure><img alt="Table 3：五个相邻 vLLM 版本的累计兼容修改" loading="lazy" src="../assets/images/kvcc-cache-compiler/8.jpg"/></figure>
+<p>Table 3 把 vLLM 0.30 作为起点，纵向依次到 0.34。第二列是引擎自身相对起点累计修改量，最后到 253K 行。KVCC 专用代码列分别为零、四、六、六和十行，作者指出主要是布局访问器、块大小参数、旗标或 runner 版本参数等接口变化。表内 0.33 对上一行仍为六是累计口径，不能解读成这一版无论测试什么完全不需要工作。作者也只把实际修改的源码行数放在表里，没有给迁移所需运行时测试人时、GPU 时间以及上游接口将来是否稳定。真实版本升级可能触及 block table、CUDA Graph 与张量并行的行为，即使改动很短也应该用实际生成回放检查缓存消费者。此表支持方法 DSL、编译器和执行器在这几个连续版本上复用，版本跨度或别的后端仍需实测。将源代码变化作为团队评估的一维，同时保留跨版本请求结果、延迟与物理页回收轨迹，才能估计一次升级的完整负担。</p>
+<h3 id="section-12">3.2 手写对照、首次集成与调度机制</h3>
+<p>论文的手写对照每个引擎版本先跑本版本完整 KV，再将同一到达率下的输出 token/s 除以该基础吞吐，归一化曲线可用下式表示。</p>
+<div class="math-display">$$
+R_e(q)=\frac{T_e^{\mathrm{alg}}(q)}{T_e^{\mathrm{full}}(q)} .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$e$</span> 表示当条线所在的原始引擎版本和执行栈，<span class="math-inline">$q$</span> 是以 QPS 表示的请求到达率，<span class="math-inline">$T$</span> 是整体每秒生成 token。基线虚线对应 <span class="math-inline">$R_e(q)=1$</span>。跨版本各自归一化能减少基础吞吐差异，但不完全控制调度器、Graph、前缀缓存、量化内核或模型版本。两个系统即使相对倍数相同，绝对好吞吐仍须看各自基线。每秒 token 上升也可能含答案更长的副作用，所以论文另报正确性、首 token 延迟和 token 间延迟。</p>
+<figure><img alt="Figure 5：对手写与 Vortex 的归一吞吐对照" loading="lazy" src="../assets/images/kvcc-cache-compiler/7.jpg"/></figure>
+<p>Figure 5 横轴 QPS，纵轴除以各自版本完整 KV 的吞吐。左块在 LongBench 比三种量化，中块在 MATH-500 比三种驱逐，右块对应稀疏 Quest。对 SAW-INT4，两套高优化实现大致持平，不能把其他模型优势平均转移过来。对 TurboQuant 与 QuaRot，作者发现原 vLLM 手写路径单活跃请求的 decode 计算分别变成全 KV 的 2.7 倍和 1.8 倍，KVCC 两者至多 1.17 倍，固定低比特存储带来的容量收益因实现而异。R-KV 手写路径中打分占单步时间 73%，改每 1,024 token 更新后只有完整 KV 的 1.07–1.13 倍。TriAttention 和 Random Attention 的原 fork 在 2 QPS 时各为 61 与 53 毫秒，所在版本基线 61。KVCC 对应 34 与 28 毫秒，所在版本基线 66。不同 vLLM 的基线已经不同，关闭 Graph、禁用前缀缓存和启动额外评分都能解释部分差异。Quest 在 1.25 QPS 及以上，KVCC 为 1.49–1.59 倍，Vortex 1.10–1.17 倍。Vortex 还观察到 12–17% 答案重复到 31,000 token 上限，分数从约 95 下滑到 77–83，论文把它作为可能与大量抢占和空间不足相关的系统现象。这里的观察尚不能证明一个明确机制直接导致重复，吞吐比较仍需附带分数与回答长度分布。</p>
+<figure><img alt="Figure 6：首次服务集成的吞吐与首 token 延迟" loading="lazy" src="../assets/images/kvcc-cache-compiler/9.jpg"/></figure>
+<p>Figure 6 的每个分面上排是输出吞吐，下排是首 token 延迟，曲线颜色与引擎和处理方式对应。LongBench 的 SnapKV、TOVA、Scissorhands、PyramidKV 和 KIVI 用同一批重复提示制造缓存容量压力。样本工作集约 210 万 token，而完整 BF16 配置 KV 池容量约 80 万 token，完整 KV 只有 37% 命中率。压缩后可把重复提示都放进池，驱逐在 vLLM/SGLang 的输出吞吐峰值分别为 3.28/3.05 倍。3 QPS 附近中位首 token 还在 0.3 秒以内，相同工作负载的完整 KV 已报道 24 秒，部分大延迟可以超过图中纵轴。KIVI 最大为 1.86/1.71 倍。MATH-500 对应长生成下的另一种机制，Expected Attention 1 QPS 在 vLLM 将 11,490 次抢占降至零，ITL 从 61.4 毫秒到 32.8 毫秒，两引擎吞吐峰值 1.69/1.36 倍。MuSiQue 的 CacheBlend 对比的是每段重算，吞吐为两引擎 3.6/3.4 倍，18 QPS 时中位 TTFT 至多 0.51 秒，重算为 8.7 秒，F1 与重算相差在 3% 内。此面以跨段重算作分母，不能从这个数字替换论文驱逐及量化首次集成的 3.3 倍峰值。更换流量成单发冷输入后，重复提示不足，LongBench 曲线的主要收益机制也会改变。</p>
+<p>论文分别解释为何不同处理得到不同加速。复用型长输入超过 GPU 可用池时，减一点真实每请求占用能把大量热点前缀越过驻留临界线。回收掉的物理页尤其有价值，因为排队请求可以接住空页。长数学生成的输入很短，重用 prefill 不是主要瓶颈。KV 同时增长，完整缓存导致暂停、逐出、恢复和重算，压缩帮助更多活跃请求继续解码。非前缀多段检索则同时有预先计算的缓存段、需要重算的边界段和位置关联。比较三类改动时需从可用页、命中路径与实际排队拆责任。观察输出 token/s 能看到整体吞吐，区分每请求 TTFT、平均 ITL 和回答质量可以避免把生成得更多但质量更差的输出误当服务改善。</p>
+<h3 id="section-13">3.3 编译优化、附加显存和跨架构检验</h3>
+<figure><img alt="Figure 7：固定活跃并发时逐项加入执行优化" loading="lazy" src="../assets/images/kvcc-cache-compiler/10.jpg"/></figure>
+<p>Figure 7 采用闭环、所有请求均进入 decode 的计量，从浅到深逐步添加代数改写、消冗、内核选择和融合，灰色是完整精度 KV。LongBench 并发 128，MATH-500 并发 256。纵轴是平均的相邻输出 token 延迟，标注倍数表示同方法优化前后变化。简单版本的 TOVA 59.3 毫秒，比完整 KV 53.1 毫秒还慢，节省的注意力读取被每步不必要的打分和临时结果写入抵消。TOVA 与 Scissorhands 较多受消冗和融合帮助，图中倍数为 4.69 与 3.60。R-KV 的 3.27 主要来自改写与融合。TurboQuant、KIVI 的改善有赖于选对核，QuaRot 与 SAW-INT4 对代数改写更敏感。即使所有优化都开，四比特量化单步还可能慢于 BF16，需要取回缓存池与可调度请求的容量益处来换整体收益。本图和 Figure 6 的负载不同，用它能检查执行开销去向，不能把最大 4.69 倍解读成生产 TTFT、每秒总吞吐或单条请求总耗时。若线上服务的 ITL 与排队问题同时存在，先验证这两个成因在哪个到达率开始分离，再考虑是否换内核。</p>
+<figure><img alt="Figure 8：最坏预分配与编译期显存规划" loading="lazy" src="../assets/images/kvcc-cache-compiler/11.jpg"/></figure>
+<p>Figure 8 的纵轴是每个请求的附加内存，浅蓝是按最大上下文给缓冲区保留空间，深蓝是使用编译期规划。原始每请求 113–151 MB，处理后约 1.3–54 MB，各方法缩减 2.8–91 倍，此范围只对辅助缓冲区。比如 Random Attention 在 256 个运行请求时，从约 29 GB 减到 1.9 GB，作者据此报告留下的 KV 池比例增加约 30%。分子分母都需要保持细节。一个算法本来就要存放大量状态，哪怕绝对值下降很多，倍数可能比少量元数据的 91 倍小。图上 Expected Attention 的 2.8 倍低于若干量化方法，其实际吞吐仍可因释放页和避免抢占而提升。编译器能利用算法设置的 1,536–4,608 token 上限规划，若实际策略在运行期间变更格式或最大容量，静态预算要同步到受限的条件，避免辅助缓冲区超额。实际迁移建议同时记录规划容量与提交后真实活跃字节，进一步看剩余缓存能否落到页池，避免只公布较大的辅助内存倍数。</p>
+<figure><img alt="Figure 9：MoE 与混合注意力两类架构的运行测量" loading="lazy" src="../assets/images/kvcc-cache-compiler/12.jpg"/></figure>
+<p>Figure 9 左两图是四张 H200 上 MiniMax-M2.7，右两图是 Qwen3.5-9B。MATH-500 使用 Random Attention，LongBench 使用 QuaRot。MiniMax-M2.7 的前者最大 1.50 倍、预算 2,048，准确率降幅约 2% 以内。后者最大 1.44 倍，4 QPS 首 token 中位从 18.9 秒到 0.36 秒。四卡提供更大的缓存容量，MoE 计算仍可能消耗大量单步耗时，因此倍数低于某些 8B 的容量断点。Qwen3.5-9B 仅 32 层中的 8 层持有常规 KV。QuaRot 在 LongBench 最大 2.53 倍，因为四比特让重复提示能够全留在池。Random Attention 在 MATH-500 最大 1.43 倍，为维持长输出的质量，作者将预算用到 8,192 token。各图的 QPS 刻度和纵轴范围不同，不能对四条峰值作无条件排序。新模型跨架构上线时可以复用同个程序接口，但需重定预算、只选目标缓存层并复测 MoE 通信和非注意力成本。优势来自 KV 承担瓶颈的程度，模型的 layer type 不足以单独预测收益。</p>
+<h2 id="section-14">4. 总结</h2>
+<h3 id="section-15">4.1 读完之后的判断</h3>
+<p>这篇论文得以把四类之前独立实现的缓存策略重述为一组阶段化计算和状态动作。输入可以是某个请求的缓存视图与查询证据，结果可以是压缩内容、活跃位置或下一阶段的读取集合。只要私有状态、已共享前缀和物理页确实按契约衔接，同一方法就可在两个引擎复用程序。它最有解释力的证据是算法相同但运行路径不同的手写对照，以及从同一策略拿走部分编译优化的消融。容量临界点处的吞吐峰值适合筛选试点负载，部署判断还必须伴随模型质量、P95、P99 和显存预算。</p>
+<p>推荐系统里可先选同时有大重复系统提示和严格用户隔离的业务，如多轮查询理解或受限生成式重排。保留完整 KV 作为原始分支，沿请求记录首 token、总时长、解码速率、已匹配的 prefix、缓存的模型和配置版本、抢占、物理块回收以及真实候选质量。检查相同用户的旧特征、后来交互、模板和生成约束是否让共享缓存变私有，避免拿逻辑字符串相等当完整等价。推理关注的是最终召回、候选选中或解释中能否保留实体约束，语言模型通用任务的准确率不能替代这一出口。</p>
+<h3 id="section-16">4.2 局限与后续跟进</h3>
+<ul>
+<li>LongBench 的热点工作集与 GPU 池容量比例特别关键。业务中长尾冷请求占比、轮转速度和连接并发不同，会改变复用收益甚至决定是否还值得压缩。</li>
+<li>所谓近似无损由两套任务的聚合指标和预算选择定义。个别难题或必须保留稀有历史证据的短查询仍可能受损，需要分别检查哪个 token 被过滤、对应指标和模型版本。</li>
+<li>代码行数来自特定公开手写实现及两套插件接口，完整编译器与运行时共享开发成本没有算到每个方法。兼容评估也只跨 vLLM 的五个版本，在更新的 CUDA Graph、模型结构或扩展 API 上需要重新验收。</li>
+<li>作者对 Quest/Vortex 的输出重复、抢占与请求收缩给出关联观察。受控实验还缺少固定输出长度、统一重试策略和独立调节池大小的对照，不能把回归完全归给一个步骤。</li>
+<li>未获得独立端到端实现或原始线上 trace 复核，也无本轮重新执行的速度和质量证据。边际 GPU 成本、峰值 P99 和冷启动恢复速度没有一组完整公开对照可代入实际生产容量规划。</li>
+</ul>
+<p>后续可以先固定模型版本、设备和工作集，做低压、容量恰好卡住和严重过载三组配对流量，并形成从逻辑 token 到真实空闲块的观测映射。然后只变化引擎执行路径，分别对图捕获、预填充共享、按周期评分和物理页回收做单变量对照，既比较绝对时间，也报告相对各版本的分母。最后给每种候选预算引入接近真实的失败集合，包括稀有约束、长输出、热门前缀重写和冷输入，按请求量、接受率与候选质量同窗复核。有了这些证据，才能确定应该调的是保留算法、运行时路径、用户数据的前缀身份，还是单纯增加显存。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
