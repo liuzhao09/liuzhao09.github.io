@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>Lost in the Expansion / 候选扩展下的锚点引导重排 | liuzhao09</title>
+<meta content="浅候选锚点约束生成式重排的新增与丢失证据" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / aglet-expansion-robust-reranking</p><h1 class="paper-title">Lost in the Expansion / 候选扩展下的锚点引导重排</h1><p class="paper-dek">浅候选锚点约束生成式重排的新增与丢失证据</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">搜索重排</span><span class="tag">证据保留</span><span class="tag">GRPO</span><span class="tag">2026-12-15</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>University of Electronic Science and Technology of China</dd></div><div><dt>记录日期</dt><dd>2026-12-15</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 候选扩展如何改变榜单</a>
+<a class="toc-l2" href="#section-3">1.2 从排序均值到查询状态</a>
+<a class="toc-l2" href="#section-4">1.3 为什么不只做候选截断</a>
+<a class="toc-l1" href="#section-5">2. 方法</a>
+<a class="toc-l2" href="#section-6">2.1 冻结浅池行为锚点</a>
+<a class="toc-l2" href="#section-7">2.2 排序差、命中反转与受保护证据</a>
+<a class="toc-l2" href="#section-8">2.3 相对优势更新与标准列表推理</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 数据和未经调优的扩展对照</a>
+<a class="toc-l2" href="#section-11">3.2 同骨干主要结果及跨深度变化</a>
+<a class="toc-l2" href="#section-12">3.3 未见数据集的证据转移</a>
+<a class="toc-l2" href="#section-13">3.4 奖励消融与浅池稳定性</a>
+<a class="toc-l2" href="#section-14">3.5 格式成功率与模型选择</a>
+<a class="toc-l1" href="#section-15">4. 总结</a>
+<a class="toc-l2" href="#section-16">4.1 证据读取与业务映射</a>
+<a class="toc-l2" href="#section-17">4.2 现有结果的限度</a>
+<a class="toc-l2" href="#section-18">4.3 可检验的后续方向</a></nav><article class="article markdown-body"><h1>Lost in the Expansion / 候选扩展下的锚点引导重排</h1>
+<p>电子科技大学的 Jiacheng Zhu、Bing Li 与香港教育大学、西悉尼大学、新加坡 A*STAR 的合作者研究了列表式重排中的跨深度稳定性。AGLET 在训练时用同一查询的浅池结果作为行为锚点，对深池输出的排序变化、命中反转和旧证据降位分别给反馈。arXiv 首版提交于 2026 年 12 月 11 日 UTC，本文依据 12 月 14 日美东公告中的版本。作者代码入口已核验可访问，本文分析基于论文数据与训练说明。<a href="https://arxiv.org/abs/2612.18476">论文原文</a> · <a href="https://github.com/BdLI-group/AGLET">作者代码</a></p>
+<p><strong style="color:#c2410c">扩大候选池能够暴露更多可能相关的证据，也可能把浅池已发现的证据挤出列表前部。对候选项共同建模的生成式重排器，怎样同时利用扩展带来的证据机会，并保住原先已找到的证据？</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 候选扩展如何改变榜单</h3>
+<p>检索系统通常先用便宜的匹配器形成候选池，再用更强的模型在较小范围内精细比较。稠密检索将查询与文档映射为向量，目标是在整个索引上快速获取一批可用条目。生成式列表重排器读入查询与一组带编号的候选，按整体上下文输出编号排序。它可以利用候选之间的相对相关性，比如判断两段文字是否只复述同一个事实，或者是否各自解释了多跳问题中不同的一环。候选池深度决定了这一步能够接触的材料，所以加大深度通常被视为给二阶段模型更多纠错机会。只要新增集合包含了之前缺失的支持文档，重排就有可能把它抬进下游读取范围。</p>
+<p>然而，扩大输入集合与扩大最终输出预算是两个不同的操作。AGLET 的实验只改前者，无论把 5、20 还是 50 篇材料交给模型，最终都考察排名前 5 的证据。生成式重排器要重新比较整份长列表，旧条目可能因为上下文位置、文本长度、重复主题或竞争条目发生位次变化。在问答场景中，被挤出的可能是一个决定答案的桥接事实。旧材料仍然在候选池里，下游阅读器却再也看不到它。第一阶段以集合为单位的召回率即使上升，前五个位置里的有效证据仍可能减少。引言提到位置和候选顺序的敏感性用来解释这种现象为何值得关注，文章没有通过受控实验把观察到的下降归因于某一种具体注意力机制。</p>
+<figure><img alt="Figure 1：候选扩展带来的证据恢复与挤出" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/1.jpg"/></figure>
+<p>Figure 1 上半部分从浅池未命中开始。金标证据处在原截断范围以外，扩展后进入重排列表的第三位，因而前五位从没有金标变成至少有一个金标。下半部分的起点不同，浅池的第二位已经出现了金标，但新候选加入后，证据被推到第八位，越过同一个输出截断线。图中的两条箭头都代表增加输入后再重排，绿色和红色结果来自两组独立查询状态，并非同一条目在一个列表中的连续两步。判断是否已命中只需要检查截断内是否存在任一金标。强模型在新增候选中选择相关文本当然可能创造恢复机会，但浅池旧候选之间本来就存在顺序差，深池内重新排序也可以在旧候选之间完成一次恢复。类似地，受损时旧金标仍可能出现在前五之外。图意因此要求同时记录候选身份、金标位次和评价截止，读到浅深之间的净均值还不足以解释这种状态翻转。一张表只给最后的前五分数时，恢复的查询和受损的查询可能恰好相互抵消。</p>
+<h3 id="section-3">1.2 从排序均值到查询状态</h3>
+<p>对话检索、长记忆问答与多跳检索的证据形态不同。某些问题只要找回一条含实体名的记录就能回答，另一些问题同时依赖两段来自不同时间的对话。单个二元命中会把“保留唯一证据”和“只剩两条证据中的一条”放在同一类。nDCG 则会因相关文档个数或位次改变而连续变化。论文把两种观测并列，是因为放大候选时它们可能方向不同。增量可能表现为一批原先失败的低难查询得到一个答案线索，代价是此前包含多个线索的高难查询被挤掉第二条证据。命中率可以上升，折损累计相关性和答案完成度仍有另外的走势。反馈信号如果只用一种统计，模型就可能忽略另一种变化。</p>
+<p>以重排同一批电商或内容候选为例，若扩大集合后主意图相关条目从第二滑到第五，但仍然有一个正例留在榜单，二元命中仍然计成功。消费产品中第五位和第二位常有不同曝光机会，排名退化可能真的改变用户看到何种条目。这里的类比只是对固定截断和位次变化的说明，原文实验全部以检索金标为依据。业务场景还涉及曝光偏差、相关性标签稀疏和融合规则，必须重新解释保护集合的定义。论文中一个证据条目有明确判定，适合作为诊断任务；点击日志中的弱标签未必足够可靠来承担同一职责。</p>
+<p>把浅池和深池查询按命中组合切为四种状态后，能看出变化集中在哪里。浅池没找到、深池找到了是 Gain；浅池找到、深池没找到是 Harm；两边都找到是 Preserved；两边都没有则为 Failed。前两类相减得到命中净变化，后两类在净差里自动抵消，仍然对理解模型可改进区间重要。可用标注少、浅池命中低时，“受损”天然难发生，高保护分数有可能只是锚点很少发现证据。反过来，浅池已接近饱和时，Gain 的天花板本来就低。比较不同骨干的绝对 Gain 或 Harm 时，还要查看它们的起始命中分布。</p>
+<p>模型失去 JSON 排序格式是另一条链路。论文用有金标的完整查询集计算 nDCG，非法输出按空榜单处理，使失败保留在整体指标里。四状态则只在浅深两侧均合法的查询对计算，否则缺失的一边没有有效排名可作证据定位。不同模型或不同深度的合法交集可能不同，Net 的分母随之变化。读这个实验时，应同时看完整集的排名指标和格式成功率，两者共同说明表格里的 Net 是否只覆盖了一批较容易解析的样本。对于部署，格式失败同样需要回退策略，不能把有效对表现直接当成所有请求的用户体验。</p>
+<h3 id="section-4">1.3 为什么不只做候选截断</h3>
+<p>部署者可以直接限制输入深度，减轻长列表带来的位置偏差和延迟，但这样也限制了可恢复证据的最大集合。作者考察的切入点是让同一骨干在接收扩展池时获得更合适的训练信号。零样本列表提示、重排蒸馏、成对或集合式提示、针对推理链给奖励等方向分别改善了不同方面。AGLET 的比较着眼于两个候选深度之间的证据行为，训练时用同一查询的浅输出刻画原能力，同时用金标判定哪些旧位次有保留价值。实现上可以仍沿用现有列表提示和输出解析器，改动放在训练样本组织和奖励上。</p>
+<p>跨深度优化也有一个灰区。输入越深，模型的比较环境就越陌生，过于保守会丧失扩展的价值；把浅列表的顺序视为绝对目标，还会把浅模型的已有错误固化。作者因此对正向排名增量给较强权重，同时只保护锚点已经抬到前部、且被标注为相关的项目。最终的检验是两个方向能否同时观察到：深池上的完整集排序提高，浅池原有质量没有普遍退化。两个条件分别对应额外候选能否被使用和旧输入习惯能否继续成立。</p>
+<h2 id="section-5">2. 方法</h2>
+<h3 id="section-6">2.1 冻结浅池行为锚点</h3>
+<p>论文先为每个查询组织一对嵌套列表。原始 BGE-M3 候选排序给出浅池和前缀包含浅池的深池，训练用五深度作锚、二十深度作展开。令 <span class="math-inline">$S_d(q)$</span> 为深度 <span class="math-inline">$d$</span> 的排序输出，固定只检查前 <span class="math-inline">$s$</span> 位。式（1）把每个金标贡献按对数位次加权，再除以理想排序的累计贡献：</p>
+<div class="math-display">$$
+N_d(q)=\frac{\sum_{i=1}^{s}\mathbf{1}[S_d(q)_i\in G(q)]/\log_2(i+1)}
+{\sum_{i=1}^{\min(|G(q)|,s)}1/\log_2(i+1)},\qquad d\in\{s,K\}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$q$</span> 是查询，<span class="math-inline">$G(q)$</span> 是已有金标文档集合，<span class="math-inline">$S_d(q)_i$</span> 表示深度 <span class="math-inline">$d$</span> 的重排输出中第 <span class="math-inline">$i$</span> 个条目，<span class="math-inline">$s$</span> 是两个榜单共用的评价截止，<span class="math-inline">$K$</span> 为更大的候选池深度。分母使用查询能具有的最大相关位次总权重，多个证据前移和丢失可以在同一指标里体现。式（2）按所有有金标的查询平均深浅差：</p>
+<div class="math-display">$$
+\Delta_{s\to K}=\frac{1}{|Q|}\sum_{q\in Q}\bigl(N_K(q)-N_s(q)\bigr).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$Q$</span> 是金标非空的查询全集，<span class="math-inline">$N_K$</span> 和 <span class="math-inline">$N_s$</span> 分别对应深输入与浅输入。这里考察的是一次改变输入深度后的分数漂移。比较调优前后固定深度的性能时，减数应换成同深度旧模型分数，两种差分的解释各自成立。 令 <span class="math-inline">$y_d(q)=\mathbf{1}[S_d(q)_{1:s}\cap G(q)\ne\varnothing]$</span>，式（3）对两侧都合法的输出配对定义四个穷尽状态：</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathrm{Gain}_K(q)&amp;=\mathbf{1}[y_s=0\land y_K=1],\\
+\mathrm{Harm}_K(q)&amp;=\mathbf{1}[y_s=1\land y_K=0],\\
+\mathrm{Preserved}_K(q)&amp;=\mathbf{1}[y_s=1\land y_K=1],\\
+\mathrm{Failed}_K(q)&amp;=\mathbf{1}[y_s=0\land y_K=0].
+\end{aligned}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$y_s$</span> 和 <span class="math-inline">$y_K$</span> 只是前 <span class="math-inline">$s$</span> 位是否至少含一个金标，四项指示量各取零或一，且单个配对恰有一项为一。数据集层面的式（4）把方向相反的状态相减：</p>
+<div class="math-display">$$
+\mathrm{Net}_K=\frac{1}{|Q_K|}\sum_{q\in Q_K}\bigl(\mathrm{Gain}_K(q)-\mathrm{Harm}_K(q)\bigr).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$Q_K$</span> 是两个深度都给出合法榜单的查询子集。Net 等价于在该子集测得的深浅二元命中率之差。因为一条具体证据的降位可能不改变二元命中，之后还需要独立的证据保护项。 式（5）缓存冻结骨干产生的浅榜单：冻结版本参与训练，但它的榜单并非人工金标；保留哪些原有证据仍由标注集合和可见位次联合决定。</p>
+<div class="math-display">$$
+B(q)=R_{\theta_0}(q,C_s(q)).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$C_s(q)$</span> 是浅候选集合，<span class="math-inline">$R_{\theta_0}$</span> 是冻结生成式排序器，<span class="math-inline">$B(q)$</span> 是按查询保存的浅池排序。后续可训练策略只接收扩展池与查询，锚点只供打分端使用。<strong>训练前完成浅池推理并缓存</strong>，避免每次生成多条深榜单时重复做浅池前向。</p>
+<figure><img alt="Figure 2：AGLET 总体框架" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/3.jpg"/></figure>
+<p>Figure 2 上半部左侧把查询和扩展候选交给 Actor，同一查询产生多条排序，每条排序对应一组生成位置概率。锚点和金标沿另一条线进入计算奖励的模块，统计排序差、二元命中变化和受保护项降位，还检查列表合法性。浅锚是已经生成并缓存的排序，右侧参与 KL 的冻结 Ref 是在训练输入和生成位置上的概率参考，两者来源可以是同一初始模型，参与计算的对象和作用不同。奖励组归一化后，策略得到同一查询内的相对优势。奖励可以因新证据而提高，也可以因已有证据滑落而降低。右侧参数更新仍按当前策略、旧策略及冻结参考的概率完成，图里的梯度示意压缩了算法文本中的裁剪细节。图下半部给出带 LoRA 的注意力和前馈层示意，展示参数更新如何留在重排模型中。实际推理保留标准列表接口，输入可以是浅池、训练时的深池，或窗口允许的其他深度。服务无须先跑一次浅池缓存再和深池结果合并，无须加载金标或在每次请求时计算奖励。所用参数形状属于图示结构，跨骨干有各自层数和宽度，不能从这张图推导各个模型都共享完全相同的模块尺寸。候选数仍会影响序列长度与计算，接口兼容只能减少改造工作，论文没有给出深池在生产环境里的延迟收益。算法从冻结模型缓存的浅池排序出发，也解释了为何不能把锚向量直接塞到模型提示。训练要学到的是对扩展候选组成变化的响应，若把浅榜单作为额外推理输入，会改变提示长度和线上调用数，也容易把锚本身的格式、顺序信息当作捷径。图中从 Actor 到奖励端和从 Ref 到概率对照端的两条链路分别承载排名结果与逐位置分布。</p>
+<h3 id="section-7">2.2 排序差、命中反转与受保护证据</h3>
+<p>给定一条深榜单 <span class="math-inline">$S$</span>，先算它与锚点 <span class="math-inline">$B$</span> 的 nDCG 差。式（6）把改善和退化分别乘以不同斜率： 两份榜单用同一个截止深度和同一份金标计算，连续反馈因此能区分整数命中相同、但有效证据位置不同的训练样本。锚点与当前生成共享候选前缀，重新比较时无需让原模型为每条生成重复打一遍浅池分数。</p>
+<div class="math-display">$$
+\Delta_{\mathrm{nDCG}}=\mathrm{nDCG}@s(S,G)-\mathrm{nDCG}@s(B,G),\qquad
+r_\Delta=\alpha_+[\Delta_{\mathrm{nDCG}}]_+-\alpha_-[-\Delta_{\mathrm{nDCG}}]_+.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$[z]_+=\max(0,z)$</span>，<span class="math-inline">$\alpha_+&gt;\alpha_-&gt;0$</span>。连续回报会看到金标的位置变化，正向斜率较陡，让找到更好榜单比照抄已有顺序有更高相对回报。如果正负采用同一常系数，固定查询下减去同一个锚分只是给组内各候选减同一个常数，组均值归一后绝大部分影响会消除。这里的非对称折点让同组中跨越基准的榜单分布产生真正区别；跨越命中状态和逐项证据保护还会提供额外区分。 查询级二元奖励采用前面四状态中的两个变化方向：</p>
+<div class="math-display">$$
+r_{\mathrm{gh}}(q)=\beta\,\mathrm{Gain}_K(q)-\lambda\,\mathrm{Harm}_K(q).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\beta$</span> 和 <span class="math-inline">$\lambda$</span> 都为正，浅侧命中用缓存的 <span class="math-inline">$B(q)$</span> 计算，深侧用当前采样 <span class="math-inline">$S$</span>。这个回报能单独强调从无到有和从有到无。浅深都命中时仍可能丢掉另一条金标，需要在条目层判断位次变化。式（7）定义受保护集合，式（8）对每条相关材料计算截断折扣：</p>
+<div class="math-display">$$
+\begin{gathered}
+P(q)=G(q)\cap B(q)_{1:s}\\
+D_X(x)=
+\begin{cases}
+1/\log_2(\mathrm{pos}_X(x)+1),&amp;x\in X_{1:s},\\
+0,&amp;\text{其他情况}.
+\end{cases}\\
+\ell_{\mathrm{prot}}(S,B,G)
+=\frac{\sum_{x\in P(q)}[D_{B(q)}(x)-D_S(x)]_+}
+{\sum_{x\in P(q)}D_{B(q)}(x)+\epsilon}.
+\end{gathered}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$P(q)$</span> 只包含浅池重排已经放入头部、且标注为相关的条目。锚点排序中排在头部的普通干扰材料没有保护权重。 <span class="math-inline">$X$</span> 是任一榜单，<span class="math-inline">$x$</span> 是某个条目，<span class="math-inline">$\mathrm{pos}_X(x)$</span> 是按一计数的位次。超过截断后折扣直接归零，正对应下游看不到该条目的情形。利用折扣差，式（9）得到受保护证据损失： 分子只累加单个受保护证据降位或消失的损失，分母按原有保护证据总折扣归一，<span class="math-inline">$\epsilon$</span> 防止空集合除零。新证据前移可改善全局排序奖，却不能在这项里抵扣另一条旧证据的下降。从第一位降到第五位时，对应分子约增加零点六一，落出头部时则增加一个完整的原折扣。若浅锚没有找到任何金标，这项为零，搜索空间主要由测到更好名次和从无到有的反馈引导。 所有信号在式（10）中加总：</p>
+<div class="math-display">$$
+R_{\mathrm{AGLET}}=
+\begin{cases}
+-\rho,&amp;S\text{ 非法},\\
+r_\Delta+r_{\mathrm{gh}}-\mu\ell_{\mathrm{prot}},&amp;S\text{ 合法}.
+\end{cases}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\rho$</span> 是非法输出固定惩罚，<span class="math-inline">$\mu$</span> 控制单证据保护力度。格式错误、编号重复、超界和缺条目进入非法分支。合法榜单才参与排序与证据比对。一个同时置换金标并引入新金标的合法结果可能兼得连续奖励和受保护项扣分，标量总和由调优权重决定。这些项使用同一批标签和相同截断，它们是互补反馈，不能直接视作三个独立统计证据。</p>
+<h3 id="section-8">2.3 相对优势更新与标准列表推理</h3>
+<p>对同一个扩展池采样 <span class="math-inline">$k$</span> 条排序，Algorithm 1 根据同组奖励均值和标准差计算优势： 排序合法性和金标相关性先在输出侧判定，策略更新才回到生成序列的逐词元概率。相同查询同组需要比较不同排列，因此不依赖跨查询的奖励绝对标尺；有明显证据差异的候选组合能产生更可区分的训练样本。</p>
+<div class="math-display">$$
+A_{q,j}=\frac{R_{q,j}-\overline{R}_q}{\widehat{\sigma}_q+\epsilon}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$R_{q,j}$</span> 是查询 <span class="math-inline">$q$</span> 第 <span class="math-inline">$j$</span> 条榜单奖励，<span class="math-inline">$\overline{R}_q$</span> 和 <span class="math-inline">$\widehat{\sigma}_q$</span> 分别是该查询生成组的均值和标准差，稳定项取 <span class="math-inline">$10^{-6}$</span>。算法按旧策略的词元概率比做裁剪更新，并用冻结初始模型的参考策略限制分布漂移。这个对照以同查询内的排序分歧为主，因此命中状态一直相同的组，只有当连续排序或保护项有差别时才有可分辨的回报。</p>
+<p>附录报告使用秩八 LoRA、学习率 <span class="math-inline">$5\times 10^{-6}$</span>，KL 系数零点零二，每条提示四次生成，总批大小八，在四张三十二 GB 的 RTX 5090 上训练一个轮次，共四百三十八步，回复长度上限一百二十八个词元。作者用初始学习率更高时梯度范数持续增加、关闭 KL 后策略漂移并使证据挤出增加来解释参数选择。这些是诊断过程，完整表格没有给出所有超参数的系统性扫值。推理使用普通排序提示和合法候选编号，训练用一套深度的结果能否迁移到其他深度，要看实验曲线，不由接口形式直接保证。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 数据和未经调优的扩展对照</h3>
+<p>LoCoMo 用长对话问答，测试抽取三百八十题；HotpotQA 与 ImplexConv 各抽取四百题，前者需要跨百科文档推理，后者从许多对话场景恢复隐含联系。训练与验证累计三千五百零六题与六百二十九题。LoCoMo、ImplexConv 按场景隔离；HotpotQA 将标注支持文档与词法候选组成受控前五十池，再由 BGE-M3 分数生成嵌套前缀。因此 HotpotQA 结果适合比较相同候选池上的二阶段排序变化，不能直接当作开放语料库召回的端到端得分。LongMemEval-S 仅一百五十题，完全排除在训练、超参数选择和检查点选择之外。</p>
+<figure><img alt="Table 1：原模型的浅深对照统计" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/2.jpg"/></figure>
+<p>Table 1 汇总七个重排器与三个同域任务上浅池扩展前后的原始行为。扩到二十候选后，Gain 为百分之七点七八，Harm 为百分之七点三八，两个对立变化都不罕见，净值仅正零点四一个百分点。扩到五十以后，Gain 只从七点七八升到七点九三，Harm 增到九点九一，净差变为负一点九八个百分点。右列完整集 nDCG 的平均变化也由正零点七三点变成负一点零一点，标准差读数则分别为一点八八和三点六五。两列共同说明输入更深会有相互抵消的样本级变化，但它们测不同事件及覆盖集。Net 只认合法配对里的二元命中反转，完整 nDCG 统计金标位置并将非法结果记为空。尤其不能从负净值推导全部骨干对每个任务都退化，因为平均掩盖各单元差异。一个直接的工程观测是保留同一请求的两份可比排序，用相同输出截止与相同金标并行统计，再查看新增证据与旧证据丢失是在某个任务集中，还是遍布所有召回来源。</p>
+<h3 id="section-11">3.2 同骨干主要结果及跨深度变化</h3>
+<p>三种四十亿参数骨干是 MemSifter、Qwen3 Instruct 和 Thinking；四种七十亿参数骨干是 Qwen2.5 Instruct、Rank-R1、REARank 和 ReasonRank。表中 Base 是在统一流程下运行的公布检查点，每组下行是在同检查点调优后的版本。每格使用三次随机种子统计，附录给出的种子为零、五、四十二，且报告样本标准差。第一阶段 BGE-M3 在附录补作纯检索对照，其在 HotpotQA、LoCoMo、ImplexConv 分别为 80.10、50.75、8.98。在固定候选池内改进一个原模型可先于超越纯检索；例如 ReasonRank 的 LoCoMo 原始 50.56 略低于 50.75，调优后 57.27 才超过。</p>
+<figure><img alt="Table 3：各骨干在两个深度的前五排序质量" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/4.jpg"/></figure>
+<p>Table 3 依次比较 LoCoMo、HotpotQA、ImplexConv 与三任务宏平均，分别列出二十和五十个候选。二十时，ReasonRank 的宏平均从 44.92 到 51.33，提升约六点四零；REARank 从 46.46 到 49.36，提升二点九零。MemSifter 本来就处于较高起点，作者报告二十和五十候选时分别增加四点五五和五点四七。五十时 ReasonRank 从 39.92 到 49.52，调优增量比二十时更大，调优后的绝对值则低于二十时的 51.33。这一区别对于选择输入深度很重要：相同深度对原模型的优势扩大，不能据此把最深候选作为最佳运行点。ImplexConv 是绝对值普遍较低的任务，REARank 在二十候选时从 9.19 变成 9.04，是表内唯一略降的任务级均值。宏平均上七个骨干的共同方向支持方法能迁移到不同初始化，单格例外显示隐含相关性和长尾对话证据仍很难。附录另基于一个评估种子的逐题差做双侧 Wilcoxon 检验，在六十二个覆盖完整的组合上做多重比较控制，其中四十九个达到作者设定显著性阈值且都朝正向，不能将这组探索性检验外推成所有组合均显著。训练以二十候选输入固定展开，表中五十候选是同域的新深度。以两个具体模型比较，Qwen3 Instruct 在五十时从 45.46 到 51.75，Qwen3 Thinking 从 47.83 到 54.93，两者的调优版本绝对分相差约三个点，但不能把这个差异全部归给显式推理开关，因为两个公布检查点本身也不同。主表对照最扎实之处是比较每个检查点与它各自的调优版本，避免拿一个原本较强的新模型去衬托另一个旧模型。选择业务深度时还需比较同域模型的各深度绝对分，以及新旧版本所接受的请求分布。</p>
+<figure><img alt="Figure 3：按骨干汇总的有效对净命中变化" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/5.jpg"/></figure>
+<p>Figure 3 每个面板对应从同一浅池扩展到二十或五十，对每个骨干比较调优前后的净变化。二十候选时总体 Net 约由正零点四一提高到正三点九三，五十时由负一点九八转为正三点五九。要理解柱差，附录把增量进一步拆解。MemSifter 在五十时多找回约五点八八个百分点的查询，同时 Harm 也增加约零点六二点；ReasonRank 主要从少挤出证据获益，Harm 减少约七点二零点，新发现的增加只有约零点四六点。两者都能推动净值向好，故不能看到蓝点向右移就说每个模型都降低了损害。Qwen2.5 Instruct 在二十时 Gain 甚至少约零点五八点，仍因 Harm 收缩约二点三四点而提高净差。每个模型的净值只包含它自己能解析的有效对，原版与调优版也可能有不同的覆盖。保守读法是同时看完整集分数、合法率和分量变化，再判断改进主要属于排序、格式合规还是两者都有贡献。相反，如果只用在两版都能解析情况下的同一查询集合重算，能检验格式覆盖变化是不是主要贡献者。</p>
+<figure><img alt="Figure 4：Qwen3 Thinking 的深度曲线" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/6.jpg"/></figure>
+<p>Figure 4 把三个训练域中的测试任务与未见的 LongMemEval-S 并排，横轴依次是五、十、二十、三十、四十、五十候选；顶部跟踪前五 nDCG，另外几行分别看 Gain、Harm 与 Net。每行纵轴具有自己的含义，阴影反映种子间变化，读者需要先选同一数据和统计量再比较两条曲线。经调优的 Thinking 在三个同域任务的已测扩展深度上均有更高排序分，净恢复也保持为正，然而不同任务的绝对分随深度曲线不相同。在 LoCoMo，相较未经调优的版本，Harm 下降是净值提升的重要来源。LongMemEval-S 对长度更敏感，深度加大后调优版本虽超过同深度基线，净命中仍可能为负。单个 Thinking 骨干的曲线可以用来说明二十候选训练的迁移，但不能代替其余六组模型的逐深度轨迹。实际选择深度仍需比较固定骨干的质量、合法率和系统时延曲线，论文没有提供线上费用或时延。同域不同任务的曲线差异也意味着，深度参数与初召回类型、文档粒度和问题长度之间需要联合回放。</p>
+<h3 id="section-12">3.3 未见数据集的证据转移</h3>
+<figure><img alt="Table 4：LongMemEval-S 的零样本 Gain、Harm 和 Net" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/7.jpg"/></figure>
+<p>Table 4 在完全没有参与调参的长记忆任务上按参数规模拆组。四个七十亿模型只比较浅五到深十，三个四十亿模型比较浅五到深五十；作者说明七十亿组受该任务一百二十八 K 上下文约束。设置段把上限描述得比较宽，主结果的 Table 3 则确实报告了七个同域骨干的二十、五十两层。这里第一组平均 Net 改善三点七三个百分点，第二组五点五零，不能用两个数字直接识别规模效应，因为深度不同。七十亿组几乎主要靠降低 Harm，均值少三点七九点，Gain 反而少零点零七点；其中 REARank 近乎为零，ReasonRank 有约六点七八点的 Harm 降幅。四十亿组平均新增约二点一六点而损害减少约三点三四点；MemSifter 单独来看新增三点零八点，同时 Harm 上升零点六八点。可见训练约束在外域仍会作用，但哪一个通路贡献最大取决于骨干与目标深度。不能把两个组的净增量说成调优后绝对净值一直为正。宏平均还按组等权归纳各骨干，不能当成用户请求等权加权的生产估计。</p>
+<figure><img alt="Figure 7：零样本情况下的三个四十亿模型细分曲线" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/10.jpg"/></figure>
+<p>Figure 7 细化三个四十亿模型，灰虚线是原模型，蓝线是调优版本。每行一个骨干，四列依次对应排序分、恢复、受损和净命中，横轴是四种候选深度。两个 Qwen 版本调优后在十候选处达到自身较高的排序分，扩到五十的同位差相对原模型却达到九点七九与十一点零三，说明固定深度的优化幅度和增加深度的绝对回报需要分开。五十时 Instruct 的 Harm 约由百分之十二点三八变为五点二三，Thinking 由九点三一至五点七五；它们最终 Net 仍然约为负一点六七与负三点三六。MemSifter 未经调优时各扩展深度已是正净值，改进主要表现为五十时 Gain 从百分之四升到七点零八，Harm 保持百分之一以下。按附录总表，MemSifter 在零样本浅五的 nDCG 还下降零点九一点，长记忆组的浅池表现存在额外边界。图与表合看，比较不同模型的跨域韧性应优先看每个候选预算下的绝对点位和掉点来源，而不是把较大的同位增量当成普遍的输入扩展结论。</p>
+<h3 id="section-13">3.4 奖励消融与浅池稳定性</h3>
+<figure><img alt="Table 5：MemSifter 在二十候选下的奖励消融" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/9.jpg"/></figure>
+<p>Table 5 用 MemSifter 二十候选的同一次实验框架对照完整奖励、去锚点、去连续差与改用 SFT。完整方法在三任务为 64.7、90.7、19.8，与 Table 3 中该骨干在二十候选的 64.66、90.68、19.81 读数在各自取整精度下相符，因此可以用本表直接读出移除各组件时的组内变化。去掉成对锚后仍保留 GRPO，用绝对深榜单 nDCG 优化，较完整目标下降约二点七八至三点七六点。去掉连续变化奖则保留命中反转和保护损失，下降约三点九六至四点六六点，提示二元事件无法提供全部级别的位次信息。用 SFT 取代 GRPO 后下降约五点二一至七点九七点，比较的是两套训练范式，不能把全部差值归到组归一化这个算子。三行也没有单独清除保护损失或独立修改非法处罚，所以表中无法定量分摊每一项超额收益。若迁移到金标稀疏的排序任务，应优先给损失项做单因素屏蔽和成组对照，保留相同候选池、生成采样与检查点选择。两种去除方式还同时改变同组奖励的方差与均值，组内标准化后正负样本的间距可能变化。当若干榜单恰好都保住一个金标时，去连续差会直接让原先可排序的候选更容易得到同样奖励。完整表中 HotpotQA 的 SFT 损失比其他两任务小一些，依然明显下降。该差异适合继续按查询浅锚命中和金标数拆解，观察密集位次信号究竟在哪一类样本最有帮助。它尚不足以证明奖励权重适用于所有骨干和候选来源。</p>
+<figure><img alt="Figure 5：同域测试的浅五稳定性" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/8.jpg"/></figure>
+<p>Figure 5 回到浅五候选，统计同域的七骨干乘三个数据集，避免仅看深列表上模型是否进步。图中可以同时读到各组基座和调优值与第一阶段 BGE-M3 的虚线参照。二十一个组合中有二十个保持或改善，唯一小降为 Qwen3 Thinking 在 ImplexConv 上约零点二一个百分点，量级与种子波动相近。按任务求平均，LoCoMo 由 52.65 到 55.99，HotpotQA 由 79.04 到 81.92，ImplexConv 由 9.46 到 9.66。这个测试很重要，因为若浅锚越训越差，只比较新模型内部的扩展 Net 就可能产生额外假象：浅起点变低，出现 Gain 的机会自然更多。这里同域浅端在绝大多数组合没有牺牲，增加了深池结果的解释力。浅端仍应分模型和数据源分别监测，LongMemEval-S 的浅端例外说明同域结论还受数据来源约束。图中包括完整奖励的整体效果，单凭浅端走势不能判定改善完全由保护项独自产生。如果某个业务场景大量请求仍走浅池，浅池质量应单列为回归门槛，否则只看深路径收益会遮蔽主流量效应。</p>
+<h3 id="section-14">3.5 格式成功率与模型选择</h3>
+<figure><img alt="Table 8：浅列表与深浅配对的格式成功率变化" loading="lazy" src="../assets/images/aglet-expansion-robust-reranking/11.jpg"/></figure>
+<p>Table 8 分成两组列，左组只统计浅五列表能否严格解析，右组统计同一个查询的浅五和深二十是否都可用。LoCoMo、HotpotQA、ImplexConv 的浅五宏均值分别移动正零点七一、零点一二和一点二七个百分点；成对宏均值变化分别为正一点四二、零点六八和二点零九。平均方向有改善，各骨干仍有小幅下降。MemSifter 在 HotpotQA 的深浅配对少零点一七点，输出合法性可在个别场景影响哪批请求进入诊断。附录另一张表给的深五十配对合法率按任务平均约为百分之九十八点九零、九十八点一六和九十五点七二，还要注意基线配对覆盖与具体模型的长输入短板。对于可用性分析，较可比的补充做法是在两版共同合法的查询交集重算 Gain 和 Harm，再以全量报告合法率、成功交付和回退前后的排序得分。论文已将非法结果计入全量 nDCG，这给了较稳健的总体锚点，两类统计能够交叉读取。因此格式收益本身也是可部署效果的一部分，同时仍要独立归因。</p>
+<h2 id="section-15">4. 总结</h2>
+<h3 id="section-16">4.1 证据读取与业务映射</h3>
+<p>AGLET 的可迁移部分是把扩大输入带来的变化看作同查询的成对比较，并用四个状态和位次损失把不同尺度的退化拆开。比单独盯一个深候选 nDCG 更值得复用的，是在候选构造不变、输出范围相同的条件下同时监测两类错误。浅锚作为训练参照，需要先保证高可信。源标签可能把同一证据的复述标成不同条目，还可能漏标另一篇同样有效的文档；保护项此时选择哪条材料会决定模型学到可互换内容的多样性还是强制保留特定来源。同一话题的多个证据也可能是互补而非冗余，需要在下游答案准确率或任务成功率中重新判断。原文三任务上的同骨干配对改进具有一致性，机制证据主要来自有限的消融对象和双深度状态变化，线上验证仍需另行设计。</p>
+<h3 id="section-17">4.2 现有结果的限度</h3>
+<ul>
+<li>HotpotQA 的嵌套池从含有标注支持文档和词法条目的受控集合形成。真实召回通常会出现所有深度都缺证据的查询，奖励无法恢复候选集合以外的材料。</li>
+<li>排序标签以文档相关性为主。前五有一个金标并不保证下游回答能完成多跳推理，某些互相依赖的证据组合不能由二元命中测量。</li>
+<li>7B 组长记忆任务只评到十候选，4B 组可评五十候选。组间净值改善同时受候选预算和骨干影响，不能解释为规模越大或越小就越稳健。</li>
+<li>外域测试只覆盖 LongMemEval-S 的一百五十题。对新闻、实时商品、视频和含独立流量季节性的候选池，缺少同样的验证。</li>
+<li>跨深度合法输出影响成对诊断的样本集合，完整集 nDCG 与状态净值的分母不同。若模型因提示与资源上限导致更多拒答或非法输出，必须把该变化与排序能力一起分析。</li>
+<li>调优过程使用一个候选训练深度、单个锚点和特定的第一阶段评分。增量召回通道引入不同分布且破坏嵌套时，原先的状态定义可以保留，但当前结果无法预测这种替换行为。</li>
+<li>部署侧未给首词元、中位与尾延迟、批量显存或实际吞吐结果。列表接口兼容减轻接入改造，无法消除深池输入增多带来的耗时。</li>
+</ul>
+<h3 id="section-18">4.3 可检验的后续方向</h3>
+<ul>
+<li>做同一批请求的前五、前二十和前五十回放，将候选来源、原召回位置、金标位次及合法性一起记录，再对两版共同合法查询复算净命中。按单金标、多金标与原浅池漏召分组，可检查增益是否来自新增材料。</li>
+<li>在固定骨干和相同训练步数下分别关掉连续差、二元反转以及保护项，对比每组保留多少条高置信证据；还可以只改变锚点来源，从冻结同骨干切换到更强或更弱锚点量化错误保护。</li>
+<li>将深度选择与服务预算放在同一检验里，比较输出相同数量时的证据质量、格式错误、长请求截断率和尾时延。根据任务难度或第一阶段置信度动态选深度，需与固定浅、固定深、同预算分流一起对照。</li>
+<li>加入答案侧评价。在多跳任务记录必要证据是否全部覆盖，以及下游读取是否真的提升答案正确率，以验证连续排序奖和金标恢复指标和最终任务间的联系。</li>
+</ul></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>Factorizing Sequences for Generative Recommendation / PAIR：把相邻行为的共现与方向分开建模 | liuzhao09</title>
+<meta content="从共现前缀分离有向转移并压缩较旧历史" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / pair-sequence-factorization</p><h1 class="paper-title">Factorizing Sequences for Generative Recommendation / PAIR：把相邻行为的共现与方向分开建模</h1><p class="paper-dek">从共现前缀分离有向转移并压缩较旧历史</p><div class="tag-row"><span class="tag">推荐算法</span><span class="tag">生成式推荐</span><span class="tag">有向转移</span><span class="tag">Semantic ID</span><span class="tag">2026-12-15</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>University of California, San Diego</dd></div><div><dt>记录日期</dt><dd>2026-12-15</dd></div><div><dt>类别</dt><dd>推荐算法</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 预测下一件物品时，候选树已固定</a>
+<a class="toc-l2" href="#section-3">1.2 内容簇与行为前缀</a>
+<a class="toc-l1" href="#section-4">2. 方法</a>
+<a class="toc-l2" href="#section-5">2.1 从目标物品到前缀树</a>
+<a class="toc-l2" href="#section-6">2.2 PairCode 关系嵌入与固定首令牌</a>
+<a class="toc-l2" href="#section-7">2.3 截断历史与合并多视图候选</a>
+<a class="toc-l2" href="#section-8">2.4 归一化有向转移与候选重排</a>
+<a class="toc-l1" href="#section-9">3. 实验结果</a>
+<a class="toc-l2" href="#section-10">3.1 时序留出与全量目录</a>
+<a class="toc-l2" href="#section-11">3.2 完整 PAIR 与单视图 PairCode</a>
+<a class="toc-l2" href="#section-12">3.3 前缀消融与方向核验</a>
+<a class="toc-l2" href="#section-13">3.4 长尾、逐层存活和历史滞后</a>
+<a class="toc-l2" href="#section-14">3.5 两条序列的逐步候选回放</a>
+<a class="toc-l1" href="#section-15">4. 总结</a>
+<a class="toc-l2" href="#section-16">4.1 结论与证据范围</a>
+<a class="toc-l2" href="#section-17">4.2 局限与后续跟进</a></nav><article class="article markdown-body"><h1>Factorizing Sequences for Generative Recommendation / PAIR：把相邻行为的共现与方向分开建模</h1>
+<p>Ahmad Bin Rabiah、Xiangyi Chen 和 Julian McAuley 提出了 PAIR，用同一组相邻事件构建静态语义 ID，并在生成完成后用有向转移重排。第一作者来自加州大学圣迭戈分校，合作机构为明尼苏达大学双城分校。arXiv 首版于 2026 年 12 月 10 日 UTC 提交，12 月 14 日美东公告收录。独立代码仓库本轮未核验到。 <a href="https://arxiv.org/abs/2612.17611">arXiv 论文</a></p>
+<p><strong style="color:#c2410c">纯粹从物品内容构造并预先固定语义 ID，会让可替代的物品共享前缀，却可能把用户先后购买的互补物品放入不同分支。让交互序列参与分组可改变哪些物品共享前缀，但前缀共享是对称关系，无法表达下一件物品是谁。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 预测下一件物品时，候选树已固定</h3>
+<p>论文研究按时间排列的单用户行为序列，目标是依据前面的事件预测下一件物品。三组实验采用商品评论作为交互代理，每个测试序列只有一个留出正例。在这种设定里，“这个用户对户外用品感兴趣”可以让大量物品同时变得合理，但对模型更严格的要求是，把用户实际选择的物品从整个目录拉进候选，并在十个位置内排得够靠前。一个人已经有炉子时，下一个买锅与下一个买另一款炉子都会接近户外主题，两项预测对用户下一步需求的解释却不同。作者把这种区别用于研究物品 ID 表示与解码决策怎样共同决定结果。</p>
+<p>传统的 ID 序列模型对各个物品使用单独的身份嵌入。基于语义 ID 的两阶段生成式推荐先用几层离散令牌代表每个目录物品，再训练序列模型预测目标物品的令牌。令牌可以共享词表，罕见物品于是有机会从同组其他物品学习某个前缀的生成概率。与此同时，编码器在模型看见训练序列之前就决定了物品之间共享的部分，并决定每层都要在哪些兄弟分支之间竞争。生成器可改变每个条件下对分支的评分，固定的词表映射则决定一次剪枝覆盖多少个后代物品。这个差异使得“物品知道自己属于什么类别”与“解码器知道什么时候可选到它”成为两个独立的问题。</p>
+<p>例如两个商品虽然都被分到户外用品，它们可能走不同的用品类目分支。历史里购买了炉子，模型可以提高锅所在前缀的分数。然而在束搜索第一层，锅的分支要与全部可能的前缀竞争。即使它通过首层，下一层也要与所有已产生的有效候选前缀一起竞争。后续预测时，锅本身的分数还没有独立产生。一个补打分器即使掌握很强的锅炉转移，也得等待物品身份被解码出来。用户侧表现为召回失败，模型训练侧可能只看到正确答案在教师强制条件下概率尚可。作者选择逐层追踪真实目标的存活，把这个差距从最终的 NDCG 中拆出来。</p>
+<h3 id="section-3">1.2 内容簇与行为前缀</h3>
+<figure><img alt="Figure 1：露营物品的内容编码与行为编码" loading="lazy" src="../assets/images/pair-sequence-factorization/1.jpg"/></figure>
+<p>Figure 1 以 Amazon Sports 的四件物品画出两套真实编码的前三个位置。左侧内容型 RQ-VAE 将垫子、点火器、炉子和下一次购买的锅放在四个不同的首令牌下。右侧 PairCode 让四者共享首令牌 155，并进一步让炉子和锅共享次令牌 199。沿行读可以比较各物品在两套系统里如何分组，沿列读能看出前缀的共享从哪一级开始变化。图里两个共享色块有不同含义，155 给的是更粗的行为邻域，199 表明炉与锅在更细一层仍属近邻。只共享首位时，共用的是该分支的学习和搜索证据，余下令牌仍在区分具体商品。这里展示的是目录 ID 的静态切片，特定用户到哪一层被剪枝要看后文的解码回放。也因此，这张图说明编码调整可以发生，只凭这四件商品的布局无法衡量全目录是否更准。作者随后提供了同解码器的令牌对照和尾部目标逐层存活，把可视化案例与可计量的证据接起来。对同一个目标而言，比较两边共享的第二位尤其重要，去掉后续码层会误读图中的结构变化。</p>
+<p>纯文本近邻擅长表示相似的外观、品类与用途。常见相似性可以补无交互物品的估计，也会强调不同品牌或规格之间的可替代关系。相邻行为给的是另一种稀疏观测。它有机会把功能不同却在一个接近的使用阶段被选择的物品拉到一起，也混入促销、重购、同一用户当日采购和类目曝光等因素。PAIR 不把相邻就解释为因果互补。它先把前后两个次序计成同一个无向邻接，目标是学到适合批量共享的分支。后续选哪个完整物品，仍可通过区别前后方向的分数来做。这比直接把“炉后经常见锅”写作前缀包含更贴近树结构的约束，因为两个物品共享同一个编码前缀时，交换两者不会改变这一事实。</p>
+<p>作者把自己的设计放在几类竞争方案之间。全局用户共现能表达长窗相关性，却弱化相邻行为这一具体粒度。协同过滤嵌入为目录离散化提供行为信息，需要另外训练相应的推荐器。联合调整 ID 和生成器的方案可让生成损失反向塑造词表，也要处理编号更新与模型共同训练的耦合。ActionPiece 将相邻事件的特征折叠进历史序列，让输入词元随上下文而变。论文此处关注目标物品本身的静态前缀是否也应由相邻交互塑造。同样属于利用行为，数据进入历史输入、目标编码、训练目标和候选重排的位置不同，解决的失败阶段便不同。</p>
+<p>选择近邻粒度还会让多项权衡显现。只强调共有内容，图上长尾物品未必能借到互补品的共现支持。只依靠行为边，无交互或极少交互的物品几乎无可学习的邻居。把更多相关物品塞入一个大分支会提高首层选中的覆盖，具体物品也可能在第二层开始互相挤压。因此论文同时需要给出后续码层、尾部候选存活与分频结果。如果与纯内容方法在第一层接近，最终存活改善还可以来自更合适的第二到第四层分辨率，这一点在后文确实出现。一个直接的工程问题是，能否在不改变解码骨干的情况下把这种分组替换进去，然后用单视图、无重排对照观察收益是否仍然存在。PAIR 选用静态四层编码和常规 T5，正是为了能把这个问题留给清晰的对照。</p>
+<p>前缀带来的共享还横跨训练和服务两个阶段。训练阶段若多个物品归到同一组，下一位置的首令牌梯度可由多个目标共同提供，细层仍依据不同物品分开计算。推理阶段按部分 SID 压缩候选，首位合并会重新分配有限的束搜索席位。在长尾试验里，这两个作用均可能存在。前缀构造前置意味着模型本身并未被要求显式学习一条无向边，图边是离线编码的输入，这也给后文把有向重排单独关闭留下可检验的对照。</p>
+<h2 id="section-4">2. 方法</h2>
+<h3 id="section-5">2.1 从目标物品到前缀树</h3>
+<p>设用户历史是 <span class="math-inline">$h=(i_1,\ldots,i_T)$</span>，每个物品拥有固定的 <span class="math-inline">$L$</span> 层 SID。T5 从历史编码条件出发，自回归生成真实目标 <span class="math-inline">$y$</span> 的下一层令牌，训练使用已知的正确前缀。</p>
+<div class="math-display">$$
+p_\theta(c(y)\mid h)=\prod_{\ell=1}^{L}p_\theta(c_\ell(y)\mid h,c_{\lt \ell}(y)).
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$p_\theta$</span> 是参数为 <span class="math-inline">$\theta$</span> 的生成器，<span class="math-inline">$c(y)$</span> 是目标的整条 SID，<span class="math-inline">$c_\ell(y)$</span> 是第 <span class="math-inline">$\ell$</span> 层令牌，<span class="math-inline">$c_{\lt \ell}(y)$</span> 是之前生成的前缀。对数概率等价地分解成各层条件对数概率之和。束搜索在每一层只延续得分靠前的 <span class="math-inline">$N$</span> 条前缀，完整合法 SID 到达末层后成为候选。第一层概率只看 <span class="math-inline">$h$</span>，后续概率既看 <span class="math-inline">$h$</span> 也看已经选到的分支。某一级前缀落榜时，它下面的目标无法在同一次束搜索中复活。</p>
+<figure><img alt="Figure 2：PairCode 构码与 PAIR 重排" loading="lazy" src="../assets/images/pair-sequence-factorization/2.jpg"/></figure>
+<p>Figure 2 的左右两个子图对应同一个数据源在离线和推理流程中的两种用法。左侧把相邻交互的方向合并为橙色关系边，虚线表示文本近邻提供的外部约束。关系向量确定首令牌簇后，再用量化细分后续令牌，并用尾码减少物品碰撞。右侧将完整与截断历史交给生成器，在多个候选视图里把过去不同位置的商品保留成不同长度。经过束搜索，锅已经实际出现在候选列表里，这时才允许炉子到锅的有向转移把它推到第一。橙色历史关联和右侧方向箭头可追溯到同一批原始计数，却进入不同的统计对象。左侧计算只需要确认两个物品曾紧挨出现，右侧还需要知道哪个在先。把转移有向信息拖到生成后也给出一个明确的失败条件：如果锅在所有历史视图中都没完成解码，右边的转移再强也没有目标可提分。相反，同一分支里留下来的多个后继可以先共享概率，再由有向计数把次序拉开。示例中的 155 和 199 只是这份目录的局部编号，其他训练域重新分簇以后没有可横向比较的数值含义。把两部分作为独立的服务阶段，还可以直接保存重排前的列表，以测量打分改动和目录编码改动分别贡献了什么。图中未画出码表更新、索引冲突或真实服务请求，这几项仍需在部署验证中补齐。左侧橙色向量与灰色向量在余量化之前拼接，两个输入只影响后续编码的细分。反过来看右侧，哪个历史位被截断是每条视图单独采样的，束内目标前缀从一层逐步延展，图中的红叉只表示同一视图的一次剪枝。</p>
+<h3 id="section-6">2.2 PairCode 关系嵌入与固定首令牌</h3>
+<p>从训练序列记录相异物品 <span class="math-inline">$i$</span> 后紧邻 <span class="math-inline">$j$</span> 的次数 <span class="math-inline">$n_{ij}$</span>，设置无向权重 <span class="math-inline">$w_{ij}=w_{ji}=n_{ij}+n_{ji}$</span>。文本侧以句级 T5 编码元数据，白化 PCA 后在文本空间查每个物品的十个邻居。边权 <span class="math-inline">$s_{ij}$</span> 是与文本邻居的非负截断余弦。令度 <span class="math-inline">$\deg(i)$</span> 为 <span class="math-inline">$\sum_j[w_{ij}+\lambda(s_{ij}+s_{ji})]$</span>，作者优化</p>
+<div class="math-display">$$
+\begin{aligned}
+\mathcal L(Z)
+&amp;=\sum_{i\lt j}w_{ij}\|z_i-z_j\|_2^2
++\lambda\sum_{(i,j)\in\mathcal N_{\rm text}}s_{ij}\|z_i-z_j\|_2^2\\
+&amp;\quad+\beta_1\left\|\sum_i\deg(i)z_i z_i^\top-I_d\right\|_F^2
++\beta_2\left\|\sum_i\deg(i)z_i\right\|_2^2 .
+\end{aligned}
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$Z$</span> 是全目录关系向量集合，<span class="math-inline">$z_i$</span> 为 <span class="math-inline">$d$</span> 维表示，<span class="math-inline">$\mathcal N_{\rm text}$</span> 是文本邻居边集，<span class="math-inline">$I_d$</span> 是单位矩阵，<span class="math-inline">$\|\cdot\|_F$</span> 为 Frobenius 范数。前两项让频繁转移的物品和文本邻居保持接近，后两项分别抑制各维坍缩与全局偏移。由于平方距离对交换端点不敏感，附录证明反对称相邻计数在该损失中相消。实现还对度与平滑项做归一化，并围绕度加权均值计算协方差，不能直接在未归一化公式里套入实际的 <span class="math-inline">$\beta_1=\beta_2=10$</span> 就期待同一数值路径。关系向量用 Adam 在稀疏图上优化，并据验证转移早停。</p>
+<p>首位和中间层各自解一次上述目标。<span class="math-inline">$\lambda_c$</span> 生成 <span class="math-inline">$Z^{(c)}$</span>，把归一化关系向量用 <span class="math-inline">$K_1$</span> 类的 k-means 分簇并冻结 <span class="math-inline">$c_1$</span>。<span class="math-inline">$\lambda_q$</span> 生成 <span class="math-inline">$Z^{(q)}$</span>，供中间两层搭配文本细节。合并输入与末层分别由附录式（6）和（7）给出。</p>
+<div class="math-display">$$
+x_i=\frac1{\sqrt2}[z_i^{(q)};\bar t_i].
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$x_i$</span> 是余量化的输入，<span class="math-inline">$z_i^{(q)}$</span> 与 <span class="math-inline">$\bar t_i$</span> 分别为单位化的关系向量和文本 PCA 结果，方括号内分号表示向量拼接，系数令两个模态合并后仍保持单位范数。首层的每个簇学习一个对应的向量，先从 <span class="math-inline">$x_i$</span> 减掉它以得到第一段残差，之后两个各含 256 个码字的 RQ-VAE 层进一步量化。保留首层归属可以让细层的重建目标吸收文本信息，同时保持已做好的无向分支分配。</p>
+<div class="math-display">$$
+c_4(i)=\operatorname{index}(i)\bmod 256.
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$c_4(i)$</span> 是第四个令牌，<span class="math-inline">$\operatorname{index}(i)$</span> 是目录中从零开始的物品序号，模 256 把尾码分散到共享词表。只要两个物品前三层一致且目录编号相差 256 的整数倍，仍可产生完整 SID 碰撞。本方法的直接结论是减少碰撞，目录上线时的唯一性要额外核验。离线构码完成后，物品始终使用相同的四令牌编码，生成器不再更新聚类边界。</p>
+<h3 id="section-7">2.3 截断历史与合并多视图候选</h3>
+<p>对最近第 <span class="math-inline">$\delta$</span> 个历史事件，以 <span class="math-inline">$\rho^\delta$</span> 概率保留完整 SID，否则只保留首令牌。<span class="math-inline">$0$</span> 对应最后一个历史物品，这个物品必保留完整表示。更旧位置更频繁地去掉后三层。通过相邻行为训练的首位可以在丢弃具体细节后继续表达一个共享的过往主题。其形式依据是互信息的链式法则。</p>
+<div class="math-display">$$
+I(i;y)=I(c_1(i);y)+I(i;y\mid c_1(i)).
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$I(i;y)$</span> 是历史物品对目标提供的总体互信息，<span class="math-inline">$I(c_1(i);y)$</span> 是首位保留的那部分，<span class="math-inline">$I(i;y\mid c_1(i))$</span> 是知道首位后仍需物品身份才能补足的信息。等式利用首位是物品身份的确定函数，不能推出压缩后的真实信息增加。实验中的计数估计可能因合并分组降低稀疏误差而超过完整身份的估计，这属于估计或泛化层面的收益。训练时目标编码仍是完整四层，只对输入历史随机截断。推理时保留同样的随机机制，抽五个历史视图，分别跑宽度 50 的束搜索。合并时每个出现的候选按零起名次 <span class="math-inline">$r$</span> 获得 <span class="math-inline">$1/\log_2(r+2)$</span>，跨列表累加后再截取前 50。不同视图有机会为同一个用户补出其他分支，也会显式增加解码工作量。</p>
+<h3 id="section-8">2.4 归一化有向转移与候选重排</h3>
+<p><strong style="color:#2563eb">PairCode 用不分前后的统计决定物品怎样共享前缀，推理的顺序证据由原始有向计数提供。</strong> 为稀释热门起点和终点的基数影响，作者用几何平均的出入度对 <span class="math-inline">$n_{ij}$</span> 做平滑归一化。</p>
+<div class="math-display">$$
+A_{ij}=\frac{n_{ij}}{\sigma\sqrt{(n_{i\cdot}+\tau)(n_{\cdot j}+\tau)}} .
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$n_{i\cdot}$</span> 是 <span class="math-inline">$i$</span> 的出边计数总和，<span class="math-inline">$n_{\cdot j}$</span> 是进入 <span class="math-inline">$j$</span> 的总和，<span class="math-inline">$\tau$</span> 是每个物品平均外出转移数，<span class="math-inline">$\sigma$</span> 是正计数配对未标准化分数的标准差。稀有起点和终点都有平滑分母，方差缩放让重排权重在三个域拥有较接近的量纲。缺失配对得到零增量。反向计数会改变分子和入出总量结构，实验中因此对每一种消融重做自己的归一化。</p>
+<div class="math-display">$$
+\operatorname{score}(j\mid h)=-\log_2(r_j+2)+
+\alpha\sum_{\delta=0}^{m-1}\gamma^\delta A_{i_{T-\delta},j}.
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$r_j$</span> 是多视图合并后的零起始名次，<span class="math-inline">$m$</span> 是用来查边的近因窗口，<span class="math-inline">$i_{T-\delta}$</span> 是对应的历史物品，<span class="math-inline">$\alpha$</span> 设定转移分量强度，<span class="math-inline">$\gamma$</span> 做时间折扣。默认取 <span class="math-inline">$m=4$</span>、<span class="math-inline">$\alpha=2$</span>、<span class="math-inline">$\gamma=0.3$</span>，因此第一个历史物品权重最大，之后迅速衰减。候选重排只重估已得到的 <span class="math-inline">$B(h)$</span> 内的位置，不插入新物品。推理时至多查询 <span class="math-inline">$m|B(h)|$</span> 个表项。与之相对，五个视图仍需五次束搜索。作者给出复杂度量级，未报告真实吞吐或尾延迟。</p>
+<h2 id="section-9">3. 实验结果</h2>
+<h3 id="section-10">3.1 时序留出与全量目录</h3>
+<figure><img alt="Table 1：三个 Amazon Reviews 域的统计" loading="lazy" src="../assets/images/pair-sequence-factorization/3.jpg"/></figure>
+<p>Table 1 的行对应 Beauty、Sports and Outdoors 和 CDs and Vinyl，数据来自 Amazon Reviews 2014 的 5-core 子集。Beauty 有 22,363 用户、12,101 物品和 198,502 条交互，Sports 有 35,598 用户、18,357 物品和 296,337 条交互，CDs 有 75,258 用户、64,443 物品和约 109.8 万条交互。最后一列是每用户平均序列长度，依次为 8.88、8.32 和 14.58。第三域不仅交互更大，平均每个用户可看的历史也更长，因此分域差异包含目录规模和历史结构，不能只归因于音像领域。每位用户按时间排序，最近一次作测试，倒数第二次作验证，之前作训练。转移表和编码使用训练交互，验证集也参与嵌入早停、生成器 checkpoint 和超参数选择。这使得“训练频次为零”的尾部子组仍可能出现在测试目录，纯行为图上的弱连接由文本近邻补足。这些样本的训练次数与参与文本聚类的资格是两套口径。冷商品可拥有编码并在测试出现，训练时仍可能缺少单品方向记录，重排对它便主要依赖已有的生成名次。目录增大不自动意味着尾部更容易，表中没有列出频次分桶的规模，因此应结合后面的分桶指标解读。实验报告全量目录上的 Recall 和 NDCG，给出的五个种子是同一分域码表上的生成器重复。</p>
+<h3 id="section-11">3.2 完整 PAIR 与单视图 PairCode</h3>
+<figure><img alt="Table 2：三域完整预测链路的对比" loading="lazy" src="../assets/images/pair-sequence-factorization/4.jpg"/></figure>
+<p>Table 2 每个数据集有四列，分别是 R@5、N@5、R@10 和 N@10。每位用户只有一个被留出的下一物品，在已命中时，NDCG 还会随该物品排得更后而降低。因此同一次候选交换可能显著提高 NDCG，也可能只改变排序而保持 Recall 不动。完整 PAIR 的 N@10 为 .0525、.0313、.0519，三域最强已报对照为 MHL 的 .0495、MHL 的 .0298 和 ActionPiece 的 .0451。论文所列的相对改进是 6.1%、5.0% 和 15.1%，换成 NDCG 百分点约为 0.30、0.15 和 0.68。三个值是各域各自的分母，不能把它们看作针对同一个基线的横向曲线。Beauty 的 R@10 最强对照是 RPG 的 .0809，区别于 N@10 的 MHL。CDs 缺 RPG 之外某些方法的部分行列，例如 MHL 未报该域。PAIR 的三域 R@10 为 .0861、.0539、.0868，所报相对优势为 6.4%、5.5%、4.6%。CDs 在 N@5 上的相对增益是 22.6%，也比它在 R@10 上的改进大，说明仅看一个截止点会遗漏重排所改变的排序位置。图下注明主结果对照复用了过往发表的数值。PAIR 五个种子的 N@10 样本标准差为 .0007、.0005、.0003，度量的是同一已建码表上生成器扰动。基线各自的训练成本、超参搜索、编码种子、解码配置和运行方差均不能从这一行读出。作为完整方法对已有结果的比较，这组数值很有参考价值。拆分首码、历史和方向的贡献还要依赖后续受控实验证据。主表没有真实线上点击结果，评论事件和线上视频或商品行为也有不同反馈延迟与曝光机制。即使把推荐转化目标限制成下一事件，离线界面上也无法对供给调整产生的行为回路作解释。再按截止位置细看，Beauty 前五与前十的 NDCG 改进分别为 4.7% 和 6.1%，Sports 则为 3.6% 与 5.0%。这两组并不遵循 CDs 在前五位置更强的模式。若要追究新增收益究竟集中到第几位，还需拿到完整逐位命中曲线，因为 NDCG 截止点、各指标使用的最强基线和头部排名折扣均会影响比率。</p>
+<figure><img alt="Table 3：单历史视图并关闭重排" loading="lazy" src="../assets/images/pair-sequence-factorization/5.jpg"/></figure>
+<p>Table 3 只呈现三个域的测试 N@10。PAIR 一侧保持 PairCode 与 T5，只解码一个视图且关闭方向重排。结果 .0450、.0251、.0434，对应各域最强列出的 .0400、.0244、.0424，论文报出约 12.5%、2.9%、2.4% 的相对增幅。在 Sports，.0244 是采用普通分词推理的 ActionPiece。完整链路主表里它改善到 .0264，说明不能把不同表格的最强基线直接拼接到一起。共同背景是单视图 PAIR 仍使用训练时学得的历史截断输入，在评估时也选一个截断视图。附录另给相同 PAIR 在五视图但未重排时的 .0453、.0253、.0443。三域从一视图到五视图的对应变化较小，意味着稳定对照里如果只想判断编码变化，优先使用同等解码预算便能保留不少信息。Table 3 的比较仍含历史表达与过往引用方法的差别，单独隔离首位编码更适合看 Table 4 的换首码实验。作者为 CDs 最终选的是 64 个首簇，Beauty 和 Sports 是 256 个，不能将三个域的搜索分母当作统一目录条件。在同域内看训练码表是否固定同样重要，附录说五次重复只改生成器种子。这里的标准差没有计入关系嵌入和随机聚类初始化可能带来的变化。</p>
+<h3 id="section-12">3.3 前缀消融与方向核验</h3>
+<figure><img alt="Table 4：首令牌构建与历史截断消融" loading="lazy" src="../assets/images/pair-sequence-factorization/6.jpg"/></figure>
+<p>Table 4 上半表把随机首位、文本 k-means、保留出入方向的聚类、纯文本 RQ-VAE 与 PairCode 放到同一个诊断布局。随机、文本 k-means 与有向三种替代首位共享中间层、生成器与历史截断条件，纯文本 RQ-VAE 另构整套编码。Bits 取最后历史物品的前两位，在验证集上用计数评估对下一物品预测的改善，另外两列记录测试 N@10 开关重排。Beauty 的 PairCode Bits .820，相对文本 k-means 的 .676 提高约两成，Sports 的 .560 高于次佳 .438，CDs 的 1.396 高于有向聚类 .886。然而 CDs 未重排的有向聚类 .0405 略高于 PairCode .0403，给予了“预测信息与目录排序质量相关但仍有断点”的具体反例。打开相同方向重排后，PairCode 以 .0520、.0310、.0494 占优，说明候选组成和排序证据可共同拉动指标。下半表比较完整历史与随机截断历史。不开重排时，Beauty 从 .0405 到 .0449，Sports 从 .0240 到 .0254，CDs 从 .0430 到 .0446。开重排后的变化较小，CDs 仅 .0519 到 .0523。作者在附录说明，关闭截断时用一个视图，因为全量 SID 输入没有可抽的不同截断视图。这组对照同时切换了输入表示和多视图机制，到底是训练的粗粒度抗过拟合还是多次束搜索贡献多少，表中没有完全分离。上半表 CDs 首簇数固定为 256，下半表取主配置的 64，因此不能直接用两个块中同名 PairCode 行做净差。分块核对比把整张表当作单一组消融更接近论文操作事实。在 Beauty，把当前候选重排方式固定后，文本 k-means 已有 .0515，距 PairCode 的 .0520 只有 .0005。Sports 则是 .0308 对 .0310，差仅 .0002。Bits 差距与重排后的最终间隔处在不同尺度。后者还受终端候选同质化影响，因此用 Bits 选首码是可分析的代理，最终仍应依据目标排序指标和不同层的候选去留来确认。对数值较接近的区间，进一步添加码表训练种子能帮助判断收益是否稳定。</p>
+<figure><img alt="Table 8：固定候选下的有向、合并、反向计数" loading="lazy" src="../assets/images/pair-sequence-factorization/11.jpg"/></figure>
+<p>Table 8 用五个主运行保存的同一批 top-50 候选做复算，分别采用无重排、原方向、两向合并、逆方向。三种转移版本都沿用同样的窗口、折扣和混合权重，并按自己的计数计算标准差和入出边分母。无重排的 N@10 三域是 .0453、.0253、.0443，正向是 .0525、.0313、.0519，双向合并位于中间，为 .0490、.0293、.0490。逆向变成 .0366、.0223、.0385，全部低于无重排。方向在这一对照里有真实后果，因为候选来源没有变化，形态相同的打分式只换了统计来源。它还帮助解释为什么前缀可以使用无向边，重排却不必继承同样的对称假设。一个测试反事实是把实际下一步常跟随的物品放到相反方向，模型大部分仍能召回同一批候选，但高位命中减少。需要区分 top-50 与 top-10，前者在本消融中是共同给定的，后者有物品升降和换席，所以 Table 8 的 R@10 也会变。论文用 <span class="math-inline">$\alpha=2$</span> 的验证设定测试原、反向，当权重为正时，反向分数的积极加权自然可能尤其伤害名次。这组证据支持当前设置下方向信息有效，不能顺带断言对称相邻在其他目标和另行调参的所有情形里都更差。从可复算的候选交换看，Sports 的 R@10 在无重排时为 .0479，合并 .0522，正向 .0539。Beauty 则从 .0806 经 .0839 到 .0861。这体现了两种收益：对称信号提供一部分互补线索，原方向继续改善有序下一步的选择。CDs 的正向和合并 R@10 相差 .0011，N@10 差 .0029，若只看召回将弱化方向对靠前位置的贡献。四行是同候选离线重算，没有处理生成任务中的反馈偏差。相邻先后也只按合作数据定义来构造，在突然活动促使多种商品同日出现时，跨活动窗口的有效性仍需独立衡量。</p>
+<h3 id="section-13">3.4 长尾、逐层存活和历史滞后</h3>
+<figure><img alt="Table 5：长尾、中频和热门目标的重排前 Recall" loading="lazy" src="../assets/images/pair-sequence-factorization/8.jpg"/></figure>
+<p>Table 5 以目标物品在训练中的出现频次划桶，零至四次为尾部，五至十九次为中段，至少二十次为头部。四种令牌器采用重排前 R@10，可直接看哪些频段在召回候选阶段更受影响。尾部的 PairCode 分别为 .0216、.0052、.0045，纯文本 RQ-VAE 是 .0030、.0003、.0003。倍数较大离不开很低的对照绝对值。更强的文本 k-means 是 .0167、.0010、.0009，Beauty 相对它的增量为 .0049，Sports 为 .0042，CDs 为 .0036。中频的 PairCode 优于每个域列出的替代方式，CDs 头部却为 .1256，低于有向聚类 .1334 和纯文本量化 .1276。三域结果支持低频相对收益的方向，同时保留头部折损的边界。表格按商品训练频次划分目标，不进行曝光校正，也未报告同分桶的用户或商品分布置信区间。部署时需要同时检查绝对召回和头部损失，不能只用最有利的极低基数比率判断回报。至少还应报告每个频次桶中测试目标的用户数与置信区间，否则难以把三个域上相对量级的差别捋清。已有对照里，高频物品的细微折损也可能因头部更常出现而占更大的总体权重。</p>
+<figure><img alt="Figure 3：长尾候选在四阶束搜索中的存活" loading="lazy" src="../assets/images/pair-sequence-factorization/9.jpg"/></figure>
+<p>Figure 3 的横轴是解码层数，纵轴是对数比例，统计尾部目标的真实编码前缀是否仍在宽度 50 的束内。三个小图都显示第一层的曲线接近，后面几层才把方法拉开，PairCode 相对 RQ-VAE 在最后一层比分别约 2.8、4.5、6.2 倍。统计量来自附录式（8）。由于每个视图的抽样方式一样，使用同一目标留出子集比较时，真实路径此前是否进入束内是共同的判断标准。读图时注意三幅图共享的是相同类型的对数尺度，纵向间隔按比率变化。末层的标注是 PairCode 对 RQ-VAE，同一层与文本 k-means 的比值更小，正文称为 1.4 到 2.2 倍。图中线条靠近只说明首层阶段汇总差距有限，无法断定每个召回目标都走相同分支，因为不同码表的树本身不同。随着解码向下推进，前缀存活的比例持续下滑，多个方法都遇到最后几层的筛选，只是 PairCode 保留下来的真实目标更多。这一诊断与正文“分享首令牌”的直觉结合时，也要求承认条件解码会决定细层是否真能利用共享信息。</p>
+<div class="math-display">$$
+S_d=\frac{1}{V|U_{\rm tail}|}\sum_{u\in U_{\rm tail}}\sum_{v=1}^{V}\mathbf1[c_{\le d}(y_u)\in B_d(u,v)] .
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$U_{\rm tail}$</span> 是尾部测试用例用户，<span class="math-inline">$V$</span> 是视图个数，<span class="math-inline">$B_d(u,v)$</span> 是用户 <span class="math-inline">$u$</span> 的第 <span class="math-inline">$v$</span> 个视图到第 <span class="math-inline">$d$</span> 层时保留的前缀，<span class="math-inline">$y_u$</span> 是目标。<span class="math-inline">$S_4$</span> 汇总各次单视图的 Recall@50，它发生在视图合并与重排之前。由于第一层并没有形成同样的优势，逐层构码和后续概率决策也重要。它不能替代 Table 5 的多视图重排前 R@10，后者的截止位置更靠前，且涉及视图融合。把差异分解为首层命中和进入次层后存活，有助于定位分支聚类、残差量化或末层碰撞哪个环节限制当前结果。图的纵轴也提醒读者，曲线差值较小的一段可能是比例差，判断额外召回人数仍需回到原始频次。</p>
+<figure><img alt="Figure 4：不同历史滞后的条件预测信息" loading="lazy" src="../assets/images/pair-sequence-factorization/7.jpg"/></figure>
+<p>Figure 4 横轴为从最后一个历史物品起向前数的滞后，纵轴为相对于流行度预测器的验证信息增益，以 bit 和对数刻度表示。虚线是完整物品身份做分组的估计。PairCode 在 Beauty 的滞后零和三分别为 .708 和 .288 bit，Sports 为 .471 和 .110，CDs 为 1.135 和 .628。与更强的内容分组比较，滞后三处图上标出的相对间隔约为 2.5、2.3 和 4.0。绝对信息随滞后远移而减少。附录的训练计数平滑式保留了一个重要背景。横轴是事件位置而非时间距离，所以滞后三项在不同用户和数据集中可能离目标有很不同的实际时长。每个面板的阴影表示与完整 SID 的估计差距，而非置信区间。当 SID 从完整身份换成更粗标签时，稀有对的计数被合在一起，条件频率估计的波动会变小，但看不出真实条件分布向哪一侧偏移。滞后增大后，所有曲线的绝对值普遍走低。比率仍高只能支撑保留较多共享预测线索，不能保证离开这四个位置后继续占优。</p>
+<div class="math-display">$$
+P(y\mid g)=\frac{n(g,y)+bP(y)}{n(g)+b}.
+$$
+</div>
+<p><strong>符号解释</strong>。<span class="math-inline">$g$</span> 是首令牌分组或完整物品身份，<span class="math-inline">$n(g,y)$</span> 和 <span class="math-inline">$n(g)$</span> 来自训练计数，<span class="math-inline">$P(y)$</span> 是加一平滑的边缘流行度，<span class="math-inline">$b$</span> 控制向边缘分布回退的程度。主图的数来自平均条件对数概率改善，因此完整物品 ID 的虚线低于 PairCode 并不与数据处理不等式冲突。有限样本下，先聚合得到更稠密的条件分布，可能给更好的验证预测。表格每行也选择相应的平滑强度。这个结果说明首位有能力表达较旧交互的一部分共享信号，互信息本身仍可能在丢弃细节以后减少。图只画滞后零至三，无法用它推断更久远的历史同样适合截断。</p>
+<h3 id="section-14">3.5 两条序列的逐步候选回放</h3>
+<figure><img alt="Figure 5：Sports 用户的桨绳目标通过各层束搜索" loading="lazy" src="../assets/images/pair-sequence-factorization/10.jpg"/></figure>
+<p>Figure 5 上部把同一用户已买的竿架板、渔具包、竿架、皮划艇座椅依次摆出，最后用桨绳作为目标。两行首令牌对照能看到，RQ-VAE 将桨绳和皮划艇座椅放在 181 类别，也把两个竿架分进不同类。PairCode 用 20 同时表示两个竿架、座椅和桨绳，渔具包仍在另一个簇。下部每一列是一次逐层筛选，实点表示前缀仍在束内，叉号是被剪掉的层，空圆表示后续层根本没有得到该路径。目标在两种编码的首层都保住，纯文本编码随后在第二层的五种视图都被截断。PairCode 完成四层解码，合并排名第七，方向重排到第二。正文还回放了炉子之后买锅的另一位用户，纯文本同样在第二层剪掉锅，PairCode 的锅在重排前已排第一。两个例子区分了促成入池、入池后提分这两件事，也显示一个重排机制并不保证每个成功样本都靠它翻盘。它们是有意剖析的少量案例，整体故障分布仍以 Figure 3 和分桶统计为准。</p>
+<h2 id="section-15">4. 总结</h2>
+<h3 id="section-16">4.1 结论与证据范围</h3>
+<p>PAIR 对生成式召回最有价值的观察是，物品编码可以直接改变束搜索层级的竞争关系。两条相邻方向先合并，提高某些互补品有机会处于同一个行为分支的概率。在候选内恢复真实方向后，模型得到一个很轻的次序校正。Table 3 表明去掉增强推理，离线排序收益仍可见。Table 8 表明固定候选以后仍有独立的顺序效应。Figure 3 又指出尾部优势主要从第二层往后累计，所以把全部归功于首层命中会丢掉关于量化细节的观测。组合这三项可以给一个更具体的工程指标集合，分别审视逐层目标命中、最终候选覆盖和候选内次序提升。</p>
+<h3 id="section-17">4.2 局限与后续跟进</h3>
+<ul>
+<li>主结果来自三个Amazon 评论域和单正例离线时序留出。事件可能反映购买后的评论时间，真实入口的曝光、库存、重复购买及上下文均会改变相邻关系。</li>
+<li>行为图大部分价值来自能统计到的相邻事件。完全新物品主要靠文本边进入邻域，早期序列反馈还可能受曝光或标注噪声影响。尾部统计把未见过与见过最多四次的物品放到一桶，无法分清真正冷启动和小样本泛化。</li>
+<li>模 256 的尾码减少编码碰撞但无唯一性证明。目录编号变化、版本迁移、离线训练 ID 与线上束搜索约束的一致性都需要另行验证，论文也缺少跨更新周期的旧码稳定性测量。</li>
+<li>五视图有额外解码开销，论文仅付诸复杂度分析。对于线上延迟预算尤其紧的系统，吞吐、批处理、P99 和相对单视图的单位算力收益尚无实测。主结果重复种子使用同一码表，未隔离关系图和 k-means 初始化方差。</li>
+<li>完整历史和随机截断的对照也改变了视图数。Figure 4 是经过平滑后的条件预测分数，主要为截断的直觉提供支持，不能作为首令牌保留全部历史信息的依据。</li>
+</ul>
+<p>首先可固定一套生成器、目录与束宽，跑一视图条件下的原始 ID、无向首位、再加混合余量化三种配置，对每个新旧物品记录何时第一次被剪枝。相同候选保存后，用四种方向分数复算 top-10，以避免搜索预算掩盖方向信号。如果目标流包含购买、重复消费和跨品类探索，可对这些事件类型分别看覆盖和前位变化。</p>
+<p>其次可单独增加回放中无历史交互的新物品，验证目录增长时全码冲突数、热切换期间叶子映射一致性，以及加入新物品时有多少既有 ID 需要重编码。只汇总最终 Recall 容易漏掉版本破坏与映射异常。</p>
+<p>最后可在相同总束预算下比较单宽束与多窄束，并记录重排表查询、生成 KV、SLO P99 及码本和图预处理开销。离线 NDCG 的绝对改善和服务成本放在同一请求分布下估计，才能判断随机历史视图在具体线上流量里值得多少额外解码。一个可核验的后续结果是同时给出单视图首层存活、四层存活和重排后在前十换席的数据。若实验只改善最后一项，应继续优先检查顺序打分。若最早在第二层出现差别，则应检查残差码本和分支内竞争，而非只扩大首层码本。固定这些读数后，还可以明确每一项变更影响的是有效叶子的总数、选择的名次，还是服务资源。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>

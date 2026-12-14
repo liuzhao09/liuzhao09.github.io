@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta content="width=device-width, initial-scale=1" name="viewport"/>
+<link href="../favicon.ico" rel="icon" sizes="16x16 32x32 48x48 64x64"/>
+<link href="../favicon.svg" rel="icon" type="image/svg+xml"/>
+<title>河南大学 PivotDraft 精读｜共享目标缓存的轮内再起草 | liuzhao09</title>
+<meta content="FP8 预览共享已确认 BF16 KV、轮内重起草" name="description"/>
+<link href="../assets/css/site.css" rel="stylesheet"/>
+<script>window.MathJax = { tex: { inlineMath: [['$', '$'], ['\\(', '\\)']], displayMath: [['$$', '$$'], ['\\[', '\\]']] }, svg: { fontCache: 'global' } };</script>
+<script defer="" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-svg.js"></script>
+</head>
+<body class="paper-page">
+<header class="site-header paper"><nav aria-label="主导航" class="nav"><a class="brand" href="../index.html"><span class="brand-mark">LM</span><span>learning machine</span></a><div class="nav-links"><a href="../index.html">首页</a><a href="../papers.html">论文库</a></div></nav></header>
+<main class="page-shell paper-shell">
+<section class="paper-hero note-hero"><div><p class="breadcrumb">论文库 / pivotdraft-shared-cache-redrafting</p><h1 class="paper-title">河南大学 PivotDraft 精读｜共享目标缓存的轮内再起草</h1><p class="paper-dek">FP8 预览共享已确认 BF16 KV、轮内重起草</p><div class="tag-row"><span class="tag">LLM</span><span class="tag">推理服务</span><span class="tag">投机解码</span><span class="tag">KV Cache</span><span class="tag">2026-12-15</span></div></div><aside aria-label="论文信息" class="paper-meta"><dl><div><dt>机构</dt><dd>Henan University</dd></div><div><dt>记录日期</dt><dd>2026-12-15</dd></div><div><dt>类别</dt><dd>LLM</dd></div></dl></aside></section>
+<div class="article-layout note-layout"><nav aria-label="文章目录" class="toc"><a class="toc-l1" href="#section-1">1. 背景和问题</a>
+<a class="toc-l2" href="#section-2">1.1 目标前向次数与投机分叉</a>
+<a class="toc-l2" href="#section-3">1.2 预览为何要和补树连接</a>
+<a class="toc-l2" href="#section-4">1.3 验证预算与服务目标的差异</a>
+<a class="toc-l1" href="#section-5">2. 方法</a>
+<a class="toc-l2" href="#section-6">2.1 并行槽位和条件路径</a>
+<a class="toc-l2" href="#section-7">2.2 共用缓存的代理预览</a>
+<a class="toc-l2" href="#section-8">2.3 端点、保护叶和预算</a>
+<a class="toc-l2" href="#section-9">2.4 单次目标验证与提交</a>
+<a class="toc-l1" href="#section-10">3. 实验结果</a>
+<a class="toc-l2" href="#section-11">3.1 硬件、分母与工作负载</a>
+<a class="toc-l2" href="#section-12">3.2 单请求的三层基线</a>
+<a class="toc-l2" href="#section-13">3.3 长度分层与首树之外的证据</a>
+<a class="toc-l2" href="#section-14">3.4 连续批处理与额外权重</a>
+<a class="toc-l2" href="#section-15">3.5 因子消融与序列一致性</a>
+<a class="toc-l1" href="#section-16">4. 总结</a>
+<a class="toc-l2" href="#section-17">4.1 可迁移的判断</a>
+<a class="toc-l2" href="#section-18">4.2 局限与跟进</a></nav><article class="article markdown-body"><h1>河南大学 PivotDraft 精读｜共享目标缓存的轮内再起草</h1>
+<p>PivotDraft 由河南大学 Lingxiao Fu、Tianci Meng、Wenji Wang、Haoyu Li、Xiaotong Ji、Rui Zhai 与 Ke Lu 提出，作者还标注了河南省智能数据处理工程研究中心及中国科学院大学的合作关系。论文在一个解码轮里用低精度代理预览候选路径，然后从端点补出新的候选树，最后交由目标模型统一验证。独立项目与实现入口本轮未核验。<a href="https://arxiv.org/abs/2612.18073">论文原文</a></p>
+<p><strong style="color:#c2410c">树式投机解码的验证行数固定时，增加同层分支会占用向下延展的行。第一棵树一旦走到叶子，目标模型只能再产生一个额外词元。轮内补树可突破这个深度限制，但代理若重复维护完整前缀缓存会增加成本，若在浅层选错方向则会使整段新树无法被接受。</strong></p>
+<h2 id="section-1">1. 背景和问题</h2>
+<h3 id="section-2">1.1 目标前向次数与投机分叉</h3>
+<p>普通自回归解码对每个已输出位置执行一次目标网络前向。KV 缓存让已经走过的前缀无需重复计算键值，待验证的当前位置仍要用模型权重重新跑一遍。单请求下，若模型参数读取、内核启动与逐步同步占主要成本，长期按一个输出词元一轮前向的方式会让算力利用率偏低。当生成较长的代码或推理文本时，后续词元间隔还会直接反映到流式体验里。因此较小的草稿器可以先猜后面的一段，再让强目标把多个位置放在同一次前向内并行判定。若接受的子序列够长，目标执行次数下降就有机会覆盖草稿带来的额外工作。</p>
+<p>线性草稿每个位置只提供一条猜测。长度越长，正确时省下的目标调用越多，越早出现分歧时下游猜测越没有价值。部分方案在低置信度时停止构造长链，避免为不可靠的尾段继续付费。但对一个同时有几种合理续写的位置，仅靠提前停止仍然无法给目标多条较短备选。树式候选把多条分支装进一个打包验证矩阵。它让单轮的第一处分歧不必立即截断到根，也将问题变成如何把有限行用在有价值的节点。这个矩阵是一次前向的行预算，其中包括根和其它待算节点，同一层的多个候选共享它。将行都放到早期分叉可以提高前缀覆盖，第一棵树的叶子却会更浅。将行大多放在少数长链上，如果目标走向未覆盖的早期分支，则后面的行即使算完也无法提交。</p>
+<p>目标验证需要每个树节点只看到真实候选祖先和已确认历史，否则候选文本即便字面一样，其 logits 也会因看到额外兄弟而变化。正式决策到达任何叶子时，叶子自己的 logits 可以顺带给出下一个词元。这个额外词元已输出但尚无对应 KV。若立即继续构建第二片候选，必须区分它与真正进入缓存的旧前缀。同一个字面词元只要出现在各自不同的上下文，其缓存与分数就不同。追踪这条边界也是论文仍强调同宽验证器和定位采样噪声的原因，单看每轮接受数无法判断输出契约有没有被改掉。</p>
+<h3 id="section-3">1.2 预览为何要和补树连接</h3>
+<p>预览与剪枝可提前识别第一棵树内比较可能接受的路径，并把无关候选从正式验证表中移走。它只能在已有树对象的范围内选择保留内容。某一条较有希望的路径已经到叶子时，移走其它兄弟获得的空位若不再补新候选，仍然没有证据让目标在同一次前向继续判定更深词元。PivotDraft 从代理走到的端点触发同轮第二次草稿构造。最特殊的情形是代理走到一个本来没有匹配孩子的位置，输出它认为最可能的下一词元。该词元虽然在首树之外，仍可作为端点根长出若干候选，等目标统一对比。</p>
+<p>困难是端点来自近似计算。代理没有看到正确的主干时，尾子树即使内部结构好，也可能整段落空。论文对少数低间隔位置保留次优保护叶，当目标选中其中一条时有机会增发一小段，减少押注单主干的代价。保护能力有明确边界，叶子自身没有再起草的深后缀，无法替代宽树在多个位置多层展开。设计要平衡潜在深路径与早期失配风险，跟实际模型的分布、任务及采样温度有关。</p>
+<p>若低精度代理是独立模型，常见实现需用独立缓存重放提示词，并在每轮更新前缀。随着确认长度增加，重复缓存的内存和更新会吃掉投机收益。该文让代理读目标已经计算好的 BF16 前缀 KV，只在当前树的未确认部分计算临时状态。被代理读过的缓存依旧是前面轮次确认的缓存，代理本轮的预测和状态仍只能作为草稿特征，正式提交由目标路径选择完成。代理权重与目标数值不同意味着这种混合上下文还能改变代理的猜测特性，所以共享缓存的影响应同时观察每轮开销与每轮接受词元数，不宜把它当纯内存优化来解释。</p>
+<p>在生成式推荐中，若一个请求只解码几个语义 ID，轮内预览的启动和重打包可能几乎没有时间摊销。需要生成长解释、带检索依据的答案或多字段计划时，候选路径延展才更接近论文负载。候选空间较窄且树有硬约束的系统还需要核对端点补树能否遵守相同的前缀约束，以及宽度回收后能否有效延长剩余输出。本文用通用语言任务展示算法，线上推荐时的新边界仍需用业务样本核验，不能从 Qwen3 文本速度直接估算候选服务容量。</p>
+<h3 id="section-4">1.3 验证预算与服务目标的差异</h3>
+<p>一轮能够提交的最大深度受到验证行数和草稿路径覆盖共同限制。即使两套策略都打包六十四行，它们在目标前向之前做掉的工作量也可以不同。直接树将较多节点铺在高分分支上，补树则以主干和端点为中心重新排一次。对于每个运行样本，这两项变体可先要求正式目标看到相同的已确认词元，记录直接树的分支宽度和补树使用的预算，再测哪条路径得到的真实输出更长。通过这套对照，若新方法只是多给了验证行，结果会显露在行预算；若增加的是原来无法验证的后缀，则在同宽下仍可观察到目标沿新增节点提交。论文用接受路径和首树外节点统计连接这两个层面的证据。</p>
+<p>另一个分离是单条延迟与固定并发下持续服务吞吐。如果已有连续批处理，下一轮目标调用可以替不同请求并行计算，减少某一请求轮数腾出的空间未必总能按单条的速度倍数换成容量。预览需要启动自己的计算，还会让不同请求的一轮消耗随主干长短变化。批调度按可用行数拼装时，可能出现短请求等待长轮、缓存页释放延后以及单轮步长分布改变。论文因此另外改变了执行策略，将初树节点前面的大部分目标层激活保存给正式验证，并报告指定负载下的聚合吞吐。这里仍有值得追踪的其它目标，例如排队时间、词元间隔和请求尾部。这些变量的可复现判断需要固定请求到达和硬件，不宜从单请求峰值外推。</p>
+<h2 id="section-5">2. 方法</h2>
+<h3 id="section-6">2.1 并行槽位和条件路径</h3>
+<p>一轮开始时，目标缓存包含确认前缀至 <span class="math-inline">$x_t$</span>，已送到客户端但没有键值的锚为 <span class="math-inline">$h=x_{t+1}$</span>。Domino 读取该锚和目标的已确认隐藏特征，用一个含 16 个位置的前向生成各槽位表示。递归头读父节点的词元及其状态，将同一槽位下不同父路径的词元得分分开。附录式（D.1）可写成以下等价的参数记法。</p>
+<div class="math-display">$$
+b_j(w)=W_w^\top z_j+\eta g_{J_j,w},\qquad c_j(w\mid u)=b_j(w)+\delta_j(w\mid u),\qquad
+\delta_j(w\mid u)=U_w^\top\operatorname{SiLU}(W_z z_j+W_r r_u+b)+b_w^\prime .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$j$</span> 是草稿槽位，<span class="math-inline">$w$</span> 是词表候选，<span class="math-inline">$u$</span> 是父节点，<span class="math-inline">$z_j$</span> 为并行骨干的槽位表示，<span class="math-inline">$W_w$</span> 和 <span class="math-inline">$U_w$</span> 是对应词元的读出权重，<span class="math-inline">$r_u$</span> 为父路径递归状态，<span class="math-inline">$W_z,W_r,b,b_w^\prime$</span> 为投影和偏置。<span class="math-inline">$g_{J_j,w}$</span> 是对齐生成位置 <span class="math-inline">$J_j$</span> 的 Gumbel 值，贪心下系数 <span class="math-inline">$\eta$</span> 为零，采样草稿中为 0.7。<span class="math-inline">$b_j$</span> 为基础得分，<span class="math-inline">$c_j$</span> 是加路径残差后的条件得分，首槽残差为零。草稿端位置噪声影响树覆盖，目标端仍按自己的正式规则计算。</p>
+<div class="math-display">$$
+q_j(w\mid u)=\frac{\exp(\beta c_j(w\mid u))}{\sum_{w^\prime\in\mathcal S_j}\exp(\beta c_j(w^\prime\mid u))},\qquad
+S(v)=S(u)+\log q_j(\tau(v)\mid u).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$\mathcal S_j$</span> 是槽位短名单，<span class="math-inline">$\beta=0.8$</span> 缩放条件得分，<span class="math-inline">$q_j$</span> 是短名单上的转移权重。<span class="math-inline">$u,v$</span> 为父子节点，<span class="math-inline">$\tau(v)$</span> 为孩子的词元，<span class="math-inline">$S$</span> 累积从根到当前节点的对数路径得分。根起点设为零，对数转移项非正，使子节点无法超过父节点，平局时父节点优先。因此取最高累积分数仍能在验证前保留所选节点的祖先。每个父节点最多提议八个子节点，单请求首树预览保留根加 31 个候选。采样的第一次预览用由前驱边缘加权的聚合状态控制成本，正式端点再起草按每条路径独立维护递归状态。论文用已发布、蒸馏适配和 rollout 调优权重区分基线，主贡献属于推理程序，并未报告对目标模型再训练。</p>
+<h3 id="section-7">2.2 共用缓存的代理预览</h3>
+<p><strong>代理每行只读取已有确认前缀、本轮已保留主干和该行的祖先。</strong>代理在新路径上生成临时 KV，已确认的 BF16 KV 由目标提供。两类状态的使用位置由式（1）明确划分。</p>
+<div class="math-display">$$
+I_u=H_t\cup P_s\cup A(u),\qquad
+(k_i,v_i)=
+\begin{cases}
+(k_i^{\rm target},v_i^{\rm target})&amp; i\in H_t,\\
+(k_i^{\rm proxy},v_i^{\rm proxy})&amp;i\in P_s\cup A(u).
+\end{cases}
+$$
+</div>
+<p>符号解释：<span class="math-inline">$I_u$</span> 为节点 <span class="math-inline">$u$</span> 的可见位置集合，<span class="math-inline">$H_t$</span> 为目标确认前缀，<span class="math-inline">$P_s$</span> 是同轮之前预览保留的 <span class="math-inline">$s$</span> 条记录，<span class="math-inline">$A(u)$</span> 为当前子树从根至节点含自身的路径。<span class="math-inline">$(k_i,v_i)$</span> 为位置 <span class="math-inline">$i$</span> 的键与值，上标区分目标及代理的生成源。代理查询对这个集合计算注意力，旋转位置编码取逻辑顺序而非打包实际行号。这让候选在同一位置的几条分支各自看到不同的过去，已确认缓存则被它们共用。</p>
+<figure><img alt="Figure 2" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/2.jpg"/></figure>
+<p>Figure 2 用 <span class="math-inline">$h,a,c,e,y$</span> 的具体路径把预览和正式输出分开。左半从已确认的 BF16 缓存、最后已输出锚 <span class="math-inline">$h$</span> 和目标特征出发，Domino 并行产出 16 个槽表示，再由递归头和树选择得到 32 个预览行。右半第一格画最初的候选树，第二格代理从 <span class="math-inline">$h$</span> 走到 <span class="math-inline">$a$</span>，下一词元预测为原树没有匹配边的 <span class="math-inline">$c$</span>。预览保留的是 <span class="math-inline">$h,a$</span> 的行记录、代理特征及不确定性，<span class="math-inline">$c$</span> 此时仅为一个端点词元。第三格从 <span class="math-inline">$c$</span> 再造子树，因此 <span class="math-inline">$e,f$</span> 这些位于原树覆盖外的后续词元可以在本轮进入正式行表。近似竞争者 <span class="math-inline">$d$</span> 作为保护叶附在自己的位置。图中的 64 行预算扣掉两条主干和一条保护叶后，端点树还可用 61 行，其中包括 <span class="math-inline">$c$</span> 自己。最后一格用目标祖先掩码共同验证目标一致路径，输出 <span class="math-inline">$a,c,e$</span> 和额外词元 <span class="math-inline">$y$</span>。已输出锚 <span class="math-inline">$h$</span> 连同本轮沿树匹配的三条后续行一起提交 BF16 KV，<span class="math-inline">$y$</span> 的 KV 留待下一轮。预览的猜中率决定补树有没有帮助，最终选择由正式判定独立决定。整张图中反复使用的箭头指向同一个已确认缓存，表明无论预览和正式验证各进行了多少候选计算，过去已确认内容只保有一份主记录。图底下同时输出目标特征，用来继续驱动下轮草稿器。这张示例图没有画满所有行，正式验证右侧只展示代表性的行列关系。从祖先掩码读，端点后的候选在同一个真实前缀之上共享主干，却不看彼此后继；这样正式模型能针对每个假定历史独立计算。图中保护叶和 endpoint 子树对应竞争路径，若不做掩码隔离，将已缓存在同一矩阵的其它节点误作可见历史，会直接破坏后面的逐词元校验前提。图示还区分特征与缓存，特征给草稿器用于再提议，只有正式 KV 可提交。</p>
+<p>代理跟随自己在每行的第一选择，若遇到无法匹配的子边，或预算截断，则从最后保留行读取端点。即便根附近马上遇到树外预测，已保留根仍能给出一个有定义的新锚。</p>
+<div class="math-display">$$
+n=\min\{d+1,M,S_{\max}-s\},\quad
+P^\prime=P\Vert(u_0,\ldots,u_{n-1}),\quad
+a^\prime=\widetilde y_1(u_{n-1}),\quad s^\prime=s+n .
+$$
+</div>
+<p>符号解释：<span class="math-inline">$d$</span> 为代理可走路径的边数，<span class="math-inline">$n$</span> 是本次保留行，<span class="math-inline">$M=16$</span> 是一块的上限，<span class="math-inline">$S_{\max}=32$</span> 是两次预览累计上限，<span class="math-inline">$s$</span> 是旧主干计数。<span class="math-inline">$u_0$</span> 到 <span class="math-inline">$u_{n-1}$</span> 是实际保留节点，<span class="math-inline">$\Vert$</span> 为拼接，<span class="math-inline">$a^\prime$</span> 是最后保留行的首选后继，<span class="math-inline">$P^\prime,s^\prime$</span> 为新主干与长度。保留行还存次选及首二分差。剩余长度在主干之外至多七个位置时可跳过预览，主干加最后正式后继已能填满预算时可省略端点再起草。</p>
+<h3 id="section-8">2.3 端点、保护叶和预算</h3>
+<p>再起草的输入由新端点、旧目标特征和预览主干的代理特征组成。若等待目标为每个主干位置重算特征，就得在新树出现前再增加一次目标前向，破坏论文节省轮数的目标。用预览特征先提议新路径，正式判定仍要把这些新路径和主干放回目标一起计算。保护叶仅给最不确定的少数位置提供次优候选，阈值为 0.48，至多四枚，分差相同按主干顺序。顶端代理选错时，保护叶可以让目标沿备用边再走一层，长后缀仍可能整段失效。若分差大但代理判断与目标不同，策略也可能漏掉关键保护点。</p>
+<div class="math-display">$$
+B_{\rm tail}=W-|P^\prime|-|G|,\qquad
+T_{\rm end}=\operatorname{DraftTree}(a^\prime,F_t\Vert\widetilde F_{P^\prime};B_{\rm tail}).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$W=64$</span> 是单请求正式验证宽度，<span class="math-inline">$P^\prime$</span> 为主干记录，<span class="math-inline">$G$</span> 是保护叶集合，<span class="math-inline">$B_{\rm tail}$</span> 为扣除它们后分给端点树的可用行数，<span class="math-inline">$T_{\rm end}$</span> 是实际新树。<span class="math-inline">$F_t$</span> 为确认目标特征，<span class="math-inline">$\widetilde F_{P^\prime}$</span> 为代理主干特征，<span class="math-inline">$\operatorname{DraftTree}$</span> 为原有条件搜索程序。端点本身占该预算的一行。本文依靠位置与祖先关系而非简单按置信度选择不相连的行，保证编排过的每个新叶能回溯到根。</p>
+<h3 id="section-9">2.4 单次目标验证与提交</h3>
+<p><strong>同一轮仅做一次正式 BF16 验证，提交的也只有验证后匹配链的目标状态。</strong>每行除了能读取确认历史外，只能读取本行自己的祖先。温度一时正式分数使用同一输出位置的共享 Gumbel 值，不把代理首选直接送出，也不把树中候选的物理顺序当作采样顺序。</p>
+<div class="math-display">$$
+M_{uv}=\begin{cases}0&amp;v\in A(u),\\-\infty&amp;\mathrm{otherwise},\end{cases}\qquad
+y(u)=\arg\max_w\big[\ell_u(w)+\mathbf 1_{\{T=1\}}g_{J(u),w}\big].
+$$
+</div>
+<p>符号解释：<span class="math-inline">$M_{uv}$</span> 为节点 <span class="math-inline">$u$</span> 对打包行 <span class="math-inline">$v$</span> 的注意力掩码，<span class="math-inline">$A(u)$</span> 为祖先路径，<span class="math-inline">$y(u)$</span> 为目标对该行后继的决策，<span class="math-inline">$\ell_u(w)$</span> 为目标 logit。<span class="math-inline">$T$</span> 表示试验温度，<span class="math-inline">$J(u)$</span> 是由逻辑位置换算的一基输出位置，<span class="math-inline">$g$</span> 是共享噪声表上的对应抽样。确认前缀另可见。目标在每个共同前缀获得与串行参考一致的下一词元，是附录证明能够逐位归纳的数值前提。</p>
+<div class="math-display">$$
+\tau(v_i)=y(v_{i-1}),\qquad
+O=(\tau(v_1),\ldots,\tau(v_d),y(v_d)),\qquad
+C_t^\prime=C_t\Vert\operatorname{KV}_{\rm BF16}(v_0,\ldots,v_d),\qquad h^\prime=y(v_d).
+$$
+</div>
+<p>符号解释：<span class="math-inline">$v_0$</span> 是已经输出的起始锚，<span class="math-inline">$v_1$</span> 至 <span class="math-inline">$v_d$</span> 为最长目标匹配链，<span class="math-inline">$\tau(v_i)$</span> 为对应节点词元，<span class="math-inline">$O$</span> 为本轮新输出。<span class="math-inline">$C_t$</span> 与 <span class="math-inline">$C_t^\prime$</span> 分别是轮初和提交后确认缓存，<span class="math-inline">$\operatorname{KV}_{\rm BF16}$</span> 是正式目标生成的行状态，<span class="math-inline">$h^\prime$</span> 为下一轮锚。最后一个额外词元没有提交其缓存。若首轮根无匹配后继，<span class="math-inline">$d=0$</span> 仍能先提交根状态、只输出目标给出的后继。遇到结束词元或指定长度则终止；继续时已确认长度增加 <span class="math-inline">$d+1$</span>，下一轮不应重复播放已返回词元。</p>
+<h2 id="section-10">3. 实验结果</h2>
+<h3 id="section-11">3.1 硬件、分母与工作负载</h3>
+<p>单请求表在一张云 GPU 上计量，设备被系统报为 GeForce RTX 4080 SUPER，显示显存 32,760 MiB，报告时应带着这一环境口径。目标模型是 Qwen3-4B 和 Qwen3-8B。代码、数学和指令各 160 题，合计 480 题。代码含 HumanEval 48 和 MBPP 112，数学含 GSM8K 与 MATH-500 各 80，指令是 160 条 Stanford Alpaca。相同模型和温度下各方法用相同题目 ID，一次一个请求。长度以 EOS 或 1024 个新词元为限。总时间包含首段前向、草稿、预览、验证、KV 更新和取出结果，也排除了权重加载、图捕获和预热。吞吐是总输出量除请求时间，接受长度是全部验证轮的输出量均值。归因时应分别记启动成本、每轮成本和轮数，不能将任一个中间量直接换成整请求速度。</p>
+<h3 id="section-12">3.2 单请求的三层基线</h3>
+<p>以单词元 BF16 自回归、发布版投机解码器和同一验证器内的直接树作三个比较层。第一层的目标前向方式与树不同，第二层实现栈和权重也可能不同，第三层把验证器固定后更能观察轮内补树边际。在策略选择上，先读实际 tokens/s，再做同列相除，避免用某个简单基线的倍率表示相比已有调优部署的净提升。</p>
+<figure><img alt="Figure 1" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/1.jpg"/></figure>
+<p>Figure 1 横轴按两种尺寸和温度排列，纵轴是相对单词元 BF16 自回归的倍数，虚线代表第一层基准。四个色组分别为 DFlash、DominoTree、最快直接树和 PivotDraft，最后一柱在 4B 贪心为 13.07、4B 采样为 11.64、8B 贪心为 8.57、8B 采样为 7.54。图中最快直接树柱已接近最后一柱。其高度仍使用自回归分母，若要得到 PivotDraft 相对最快树的比例应把同组两柱相除。这避免将 13 倍写成对已有投机生产树的提升。每组是混合的五个数据集，不能读成某一道任务的单请求时延分位或所有文本都至少快到该值。尺寸更大时倍率下降也不能仅按模型大小推导，队列、内核效率和草稿对目标的适配同时影响绝对速度，在同一块测试卡上增长的参数会改变模型执行和内存访存的比例。另外，图中虚线与每个柱都以同一尺寸、同一温度的自回归速度为准。横跨尺寸去比较柱高，仅能比较各自的倍数，不能拿来排绝对速度。若接口已有投机，最有决策意义的是最高基线到最后一柱之间仍有多少增量，以及在相同输出长度下需要多少额外显存。</p>
+<figure><img alt="Table 1" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/4.jpg"/></figure>
+<p>Table 1 给两尺寸各两温度的 <span class="math-inline">$v$</span> 与 <span class="math-inline">$k$</span>，并把发布实现和同 BF16 验证器内的对照划成不同组。4B 的 PivotDraft 为 412.57 与 378.57 tokens/s，8B 为 266.26 与 235.97。以 8B 贪心为例，发布 DominoTree 是 144.87，DARTree 为 141.20，DFlash 为 87.53，若与最快同栈的 127 节点 rollout-tuned Domino 比，则其为 233.84。后者给出的相对收益是 13.87%，8B 温度一时同栈为 11.92%。4B 最快同栈对照是 63 节点 rollout-tuned 树，两个模式分别快 9.40% 与 9.28%。这张表同时保留发布权重、目标蒸馏适配和 rollout 调优三种行名。对照的 127 节点树拥有更多正式验证候选，同栈结果仍有意义，但比较同时体现预算分配和吞吐，不是完全固定行数的机制对照。要隔离同宽接受长度，需读 Figure 4。另一个直观差异是高接受长度并不使每一列中更大的目标跑出更高吞吐，8B 贪心的 <span class="math-inline">$k$</span> 达到 19.57 而实际吞吐仍低于 4B 的 412.57。真实服务的横向容量预测应固定模型和验证实现，同时计入 batch、输入长度分布以及缓存命中。再看两条绝对基准。贪心的单词元自回归在 4B 与 8B 分别只有 31.57 与 31.08 tokens/s，得到大倍数的前提是这里用一次目标前向只推进一个词元，不能把该基准与后面并发有所优化的运行结果拼一张比较表。以 8B 贪心看同宽 rollout-tuned 63 节点行，基线吞吐 232.13 与 127 节点行的 233.84 接近，变大宽度并未带来成比例吞吐变化，说明多铺验证候选有自己的每轮成本。4B 贪心的 127 节点 rollout-tuned 行只有 359.21，低于 63 节点的 377.12，也是用更宽行预算可能降低整体效率的例子。采用同一目标实现时，这两对行的排序差异应首先反映候选分配和矩阵计算的权衡。若特定生产系统已经过 kernel 融合、批处理和低精度目标重写，发布表中的基线顺序也可能发生变化。复现建议保留节点宽度与权重版本作为维度，再对等测同精度和同前缀设置。</p>
+<h3 id="section-13">3.3 长度分层与首树之外的证据</h3>
+<p>全量混合任务含很短、适中与触及生成上限的输出。作者按 PivotDraft 的实际输出长度分桶，用来核对加速是否只来自个别较多的长文本。</p>
+<figure><img alt="Figure 3" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/3.jpg"/></figure>
+<p>Figure 3 的四行依次为 4B 贪心、4B 温度一、8B 贪心和 8B 温度一，列为 1–128、129–256、257–512、513–1024 个输出词元。一个格子同时写相对同组 BF16 自回归的倍率和进入该格的样本数。四个试验行都在 257–512 桶达到本行最高值，4B 贪心为 14.90 倍、162 个样本，8B 温度一为 8.64 倍、192 个样本。最短的 8B 温度一桶只报告 5.25 倍，样本为 47。这里按 PivotDraft 自身输出长度分桶，假若两种后端在少量前缀上作出不同决定，组内结束长度也可能不同。短文本中首段前向和流程固定开销占比更高，是可检验的解释，图中没有把相关因素逐个隔离。训练和服务容量计划应按真实长度分布加权观察 tokens/s，另看流式词元间隔与首词元时间，不能把某个深色单格当典型请求。将本图的个数加总时，应按每一行独立得到四百八十。四行对应不同生成条件，同一提示落入的长度档可以不同。因此没有跨行做同样本配对的速度区间。若要估算一组实际请求的总体倍率，应先汇总两种方法的总用时再相除，而不是对格子上的比值做等权平均。每格输出还要考虑达到长度上限的样本。</p>
+<figure><img alt="Figure 4" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/5.jpg"/></figure>
+<p>Figure 4 的 A 面板是一轮能否到达长度阈值的生存曲线，横轴是输出位置，纵轴是达到该位置的轮比例。计数包括额外 successor。在贪心的 4B 和 8B，完整方法达到至少 16 个词元的轮比例是 50.9% 与 52.8%，去掉端点补树后为 19.0% 与 20.5%。温度一时则是 44.4% 与 43.9% 对 9.4% 与 8.9%。B 面板同宽比较给出三个条件均值，直接树 7.26–8.23，保留预览但不补树 7.52–8.98，完整方法 16.75–19.57。C 面板问的是目标是否真正接受了首树之外由新端点补出的节点，计数排除叶后额外词元，比例 72.5% 至 74.0%。这是将 A 的接受长度增益与实际访问新候选联系起来的独立诊断。A 利用补出的后缀也含正常 successor，C 则专门检查首树没有的节点，因此两面板的分子不能互换。整体增益里仍有约四分之一轮没有提出并接受首树外节点，机制对这些轮的成本必须由其它轮省下的目标前向弥补。较长路径对目标输出贡献并不直接告诉上线后的单位请求花费，仍需结合 Table 4 的每轮成本。此外，B 表能够把略长的初树接受与大幅延展分离。在 4B 贪心，直接树 8.04 到仅保留预览的 8.80，增量不到一个词元，而完整补树达到 19.15。这个差额不是单纯选中首树内一条更好的路径所能解释。C 的各行比例相对稳定，却与 A 在不同温度下的远端曲线不同，提示是否进过一个新增节点与进了多少个后续节点是两个变量。对线上分析可分别记录首个被接受的补树节点深度和整条新增后缀长度，再按是否遇到低置信位置分组。不能用有新增节点的轮比例直接乘输出总量来估算新增词元，否则会忽略这些轮在深度上的差异和短轮样本数。最后，作者在固定宽度下比较，图中长路径的优势并非只来自比对照计算更多行。</p>
+<h3 id="section-14">3.4 连续批处理与额外权重</h3>
+<p>SGLang 另设 2、4、8、16、32 个并发请求，在 Alpaca 和 MBPP 各用 128 条提示，贪心解码，新词元上限 2048。这个表是同一单卡在指定并发下的聚合吞吐，负载、长度上限、实现在此都与单请求表不同。它测的不是单请求完整的延迟分布。</p>
+<figure><img alt="Table 2" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/6.jpg"/></figure>
+<p>Table 2 对两种模型分别列两组数据和五种固定并发。在二十个单元格内，PivotDraft 均领先，Domino 是最快基线。Alpaca 相对 Domino 提升 16.4% 到 35.0%，MBPP 为 2.4% 到 18.4%，差异提示不能只报领先次数。8B 的并发 32 时 Alpaca 是 1146.9 对 870.1 tokens/s，MBPP 是 1728.3 对 1483.2。4B 的 MBPP 在并发 16 时 2489.0 对 2431.4，优势约 2.4%，在并发 32 时则是 3030.7 对 2798.1。绝对吞吐增加随负载并不具有同样的相对斜率。表内也有次级基线的交叉，4B Alpaca 并发 2 下 DFlash 282.6 高于 EAGLE-3 的 239.5，并发 8 时 EAGLE-3 764.5 仍低于 DFlash 的 895.2；8B Alpaca 并发 32 时，即使两者都有投机，DFlash 720.5 低于只用自回归的 741.4。4B MBPP 并发 32 时 EAGLE-3 1186.6 也低于 AR 的 1335.8。投机机制面对已充分批处理的执行可能把额外草稿顶到关键路径。测试最大并发 32，无 P95 或抢占压力曲线，表里的高并发优势不能直接当作 SLO 条件下的持续容量。把弱基线的交叉和冠军的交叉分开有助于理解并发现象。4B Alpaca 从并发二到三十二，PivotDraft 的绝对吞吐从 448.6 到 1973.6，Domino 从 332.4 到 1463.1，二者都继续增长。8B Alpaca 到并发三十二时，相对优势仍在，然而该表无法判断它的单请求 P99 是否已经达到可接受区间。8B MBPP 上从并发二的 358.3 到并发八的 1164.2，随着并发提升，目标前向内部的请求复用显然改变了吞吐分母。每个格子的多个请求可能动态完成，表里没有实际批内请求数量分布。将列号视为每一步恒定 batch，会错读排队和动态收缩。不同方法并列排在同样并发档也不代表显存分配完全相同。准确容量上线还需要同时测输入/输出长度、调度器缓存和抢占配置，并限制首字时间与完成时间。在同请求模型下若将最大后续长度调低至短解释范围，端点延展用到的机会会更少，比较结果应重新测。</p>
+<figure><img alt="Table 3" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/7.jpg"/></figure>
+<p>Table 3 是额外 FP8 权重存储，按初始化的张量形状和每元素一字节计算，以 GiB 报告。单请求代理把 36 层的 Attention/MLP 投影及词头都保留 FP8 副本，4B 和 8B 增量分别为 3.75 与 7.05 GiB。SGLang 版使首 35 层以 BF16 评估并为后续验证复用初树行的激活和 KV，只给末层投影和 FP8 词头保留副本。末层 FP8 出预览隐藏状态，FP8 词头初筛每行两个候选，再用 BF16 词头权重复评。结果总增量为 0.46 与 0.76 GiB，分别占 BF16 目标加草稿器权重的 5.3% 与 4.4%。例如 8B 词头行始终为 0.580 GiB，缩减主要来自 Attention/MLP 部分由 6.469 到 0.180。这个账本没有列批中的临时激活、缓存页碎片和服务预留，不能把两张版本表间的权重差直接当作服务显存释放。作者另报 SGLang 预留和图捕获后 4B 约 9.12–9.13 GiB、8B 约 3.92–3.93 GiB 可用空间，这种余量仍依启动条件和缓存配置而定。多 GPU 切分时共享缓存的所有权、跨卡状态复用和 draft 特征传输需纳入新的数据流分析。还可以在两项组件中看出体量归因。4B 的全层 Attention/MLP 为 3.384，最后一层仅 0.094，词头仍占压缩后总增量的大多数。8B 的 0.76 GiB 同样主要由词头贡献。若进一步压缩词头以节省显存，必须重新验收 FP8 初筛是否漏掉 BF16 复评应选的候选，不能假定减小附加权重对预览选择无影响。相同精度的词头在两实现保留相同体量，报告中的节省来自剥离多数层副本，伴随把它们的工作与正式 BF16 验证重合。若预览对象后来被剪掉，部分先算出的 BF16 激活仍不会进入正式接受链，这种浪费不反映在本表的静态权重估算。注意对两种版本测量时先固定预留的 KV 页数量和工作空间，再报告峰值或可用显存，否则表中权重增量小也无法证明可同时处理更多请求。</p>
+<h3 id="section-15">3.5 因子消融与序列一致性</h3>
+<p>作者固定单请求 480 题，分别去掉端点延展、共享 KV 和两者。吞吐换算可将每个请求首段输出一个词元和后续验证轮拆开。式（5）用统一时间单位，若以附录表的毫秒表示，可以等价写为下面的秒级形式。</p>
+<div class="math-display">$$
+v=\frac{k+N/R}{m/1000}.
+$$
+</div>
+<p>符号解释：<span class="math-inline">$v$</span> 是输出词元每秒，<span class="math-inline">$k$</span> 是首段之后单次正式验证平均输出量，<span class="math-inline">$N$</span> 为请求数，<span class="math-inline">$R$</span> 为全体请求的正式验证轮数，<span class="math-inline">$m$</span> 为把完整请求时间按验证轮摊销的毫秒数。<span class="math-inline">$N/R$</span> 把每请求首词元分给这些轮，<span class="math-inline">$m/1000$</span> 换秒。这里 <span class="math-inline">$m$</span> 并非某个 BF16 内核运行的平均耗时，含整请求其它工作分摊。</p>
+<figure><img alt="Table 4" loading="lazy" src="../assets/images/pivotdraft-shared-cache-redrafting/8.jpg"/></figure>
+<p>Table 4 左右对应贪心和温度一，每个条件均有吞吐、平均接受长度和相对完整方法的吞吐变化。以 8B 贪心为例，有共享缓存时，补树将 <span class="math-inline">$k$</span> 从 8.98 推至 19.57，摊销毫秒数由 48.23 增至 73.70。输出同样的 187,689 个首段后词元，正式验证由 20,911 轮降为 9,589 轮，全链路由 186.56 升到 266.26 tokens/s。这把多做单轮工作和减少轮数的权衡说清楚了。固定再起草但关闭共享时仍有 18.32 个词元每轮，摊销成本升至 85.07ms，吞吐退至 215.95，说明私有缓存同时改变特征上下文和全链路成本。去掉两者时四种条件比完整方法低 40.05% 至 46.28%。百分比列分母始终是完整方法，反过来从私有缓存看 8B 贪心共享版本则提升 23.30%，两百分比可同时成立。端点补树使 1920 个配对中 1918 个减少了正式轮数，其余两个持平，样本内输出相同。单项收益随另一个开关变化，不应该把两个单因素百分比简单相加后用于吞吐预测。这也说明只部署其中一项时应实测，输入长度、精度和缓存生命周期是影响能否重现该效应的条件。逐行还可以看到，8B 温度一的去补树配置降 32.32%，大于 4B 贪心下降 26.19%；这样的相对差异绑定已有目标及温度，不能推至所有采样任务。私有 KV 的影响与补树深度也交互，因为预览输入更改会变动分支排序，继而影响可接受后缀的长度。若希望将额外缓存时间和代理猜测质量单独拆开，需要把相同草稿和正式树固定在两种缓存运营策略中，再对缓存更新字节与输出一致性分别做计量。当前表只允许在其它大块保持时读到开关组合效果。联合关闭后的 8B 温度一基线虽只剩 126.76 tokens/s，仍然明显大于普通自回归，因此关闭两个模块不会变成单词元模型。预览、块草稿与并行验证的其它收益仍存在，不能用联合耗时比例估算纯目标模型的瓶颈位置。</p>
+<p><strong>一致性口径。</strong> 主结果的完整 PivotDraft 在 480 个提示、两尺寸、两温度共 1920 个输出与 64 行同宽 BF16 串行参考逐词元相同。附录还说对每个目标的四种消融 × 两温度 × 480 题，3840 个输出全部与同宽串行匹配。与普通 Hugging Face 单 token BF16 SDPA 的交叉内核对照另设在 8B 的共同前缀上，贪心为 6784/6816，即 99.53%，共享采样为 6810/6833，即 99.66%，平均总变差为 0.00505 和 0.00486。理论让相同噪声下的候选覆盖发生变化，目标逐前缀选择不变还需要有限精度的数值前提。同宽精确口径不能据此扩展为任意底层实现逐词元一致。首段逻辑位置、并列规则、停止条件和随机数按输出位置索引，均值得在移植时加到对照里。</p>
+<h2 id="section-16">4. 总结</h2>
+<h3 id="section-17">4.1 可迁移的判断</h3>
+<p>这个工作的直接增量是按近似路径重分配一次 BF16 验证的行。显式检查首树之外真正被目标接受的节点比例，使机制证据比只展示最大接受长度更完整。确认前缀、临时代理状态和正式提交状态应有分别可测的生命周期。若带来线上成本下降，应能在同一请求追踪中看到正式前向次数下降，并说明为此付出的代理前向、打包、轮内状态存取与权重常驻代价。业务如果已有强直接树，从同栈最强调优对照的约 9% 至 14% 增益起算比从十倍量级的自回归对照起算更贴近真实决策。目前证据的优势可以用于选择先查哪一种耗时，不足以替代服务重放和在线实验。</p>
+<h3 id="section-18">4.2 局限与跟进</h3>
+<ol>
+<li>两个目标同属 Qwen3，草稿针对目标适配和 rollout 调优，未呈现到其它模型家族、长上下文配置或更大目标上的同规模实验。先用拟上线的目标及已有草稿做固定吞吐和固定宽度的交叉比较，分别保留原始草稿权重和相同语料适配后的多个带标签版本，才能定位草稿兼容性对接受路径的作用。</li>
+<li>单请求与连续批处理的低精度实现不同，末层 FP8 的权重节省不能直接套到全层预览。SGLang 的负载在单设备固定并发和两类题目下测得，还应跟踪混合输入、动态到达、短输出及抢占条件中的尾延迟。激活复用与新增节点重算应按请求分桶计时，队列等待独立统计。</li>
+<li>共享 KV 与预览依赖逻辑位置和底层格式匹配。对不同框架、张量并行或分片缓存，重读/传输临时特征可能抵消计算优势。复现需设确认缓存读写检查，把页生命周期、复制字节、峰值缓存和未提交节点清退纳入性能分析，避免性能数据显示下降但状态边界尚未核验。</li>
+<li>一致性以同宽参考为完整结论，普通单词元内核在少数位置已有差异。部署验收务必固定随机种子、按位置噪声、EOS、长度和掩码，同时保留独立单词元后端差异率，以便将预测覆盖变化和目标 logits 数值变化拆开定位。</li>
+<li>代理错误在主干靠前时会使尾树成为无效工作，保护叶只补少数边。下一步可记录失配深度、被保护叶挽回的回退轮、端点无法访问的比例及每轮缓存更新用时，按任务难度和温度调整宽度。生成式召回可先在受约束的短语义 ID 与较长解释输出各做回放，验证短序列是否有足够的预算获益，并确认新路径仍在允许的词元集合中。只要上下文约束使第一棵树已覆盖全部合法分支，继续扩树未必有额外候选，无法把语言生成中观察到的收益作为这类召回任务的性能承诺。</li>
+</ol>
+<p>若这组工作要进入现有推理服务，值得预先记录两个退化条件。其一是在连续几轮浅处分歧且剩余预算仍长时，比较暂时切回直接树和继续补树能否减少浪费。其二是不改输出约束，仅在短请求先关闭预览，观察请求总延迟和每批释放的正式行数。若这两个对照都没有得到稳定结果，可用长度桶、可见候选书写形式和终止条件进一步抽样，明确效率损失出在补树后的候选覆盖、预览启动、图捕获适配还是调度组合。</p></article></div>
+</main>
+<footer class="site-footer"><div class="page-shell"><span>© 2026 liuzhao09. learning machine.</span><a class="text-link" href="../papers.html">返回论文库</a></div></footer>
+</body>
+</html>
