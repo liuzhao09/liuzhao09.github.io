@@ -177,24 +177,6 @@
     "./papers/recrsi-mechanism-discovery.html": "2026-11-04",
     "./papers/e-genrm-shopping-reward.html": "2026-11-04",
 
-    "./news/2026-12-14.html": "2026-12-14",
-    "./news/2026-12-11.html": "2026-12-11",
-    "./news/2026-12-09.html": "2026-12-09",
-    "./news/2026-12-08.html": "2026-12-08",
-    "./news/2026-12-07.html": "2026-12-07",
-    "./news/2026-12-02.html": "2026-12-02",
-    "./news/2026-12-01.html": "2026-12-01",
-    "./news/2026-11-30.html": "2026-11-30",
-    "./news/2026-11-27.html": "2026-11-27",
-    "./news/2026-11-26.html": "2026-11-26",
-    "./news/2026-11-25.html": "2026-11-25",
-    "./news/2026-11-24.html": "2026-11-24",
-    "./news/2026-11-23.html": "2026-11-23",
-    "./news/2026-11-20.html": "2026-11-20",
-    "./news/2026-11-19.html": "2026-11-19",
-    "./news/2026-11-09.html": "2026-11-09",
-    "./news/2026-11-06.html": "2026-11-06",
-    "./news/2026-11-02.html": "2026-11-02",
     "./papers/multi-view-moe.html": "2026-11-02",
     "./papers/pivot-teacher-correction.html": "2026-11-02",
     "./papers/raincheck-deferred-prefill.html": "2026-11-02",
@@ -202,7 +184,6 @@
     "./papers/gr4ad-x-value-alignment.html": "2026-11-02",
     "./papers/beyond-ips-mixture-replay.html": "2026-11-02",
 
-    "./news/2026-10-30.html": "2026-10-30",
     "./papers/heads-of-security.html": "2026-10-30",
     "./papers/embeddinggemma-2.html": "2026-10-30",
     "./papers/crisp-edge-moe.html": "2026-10-30",
@@ -210,7 +191,6 @@
     "./papers/lessrec-level-history.html": "2026-10-30",
     "./papers/refiner-latent-ranking.html": "2026-10-30",
 
-    "./news/2026-10-29.html": "2026-10-29",
     "./papers/gepa-curator.html": "2026-10-29",
     "./papers/merlin-moment-routing.html": "2026-10-29",
     "./papers/etamem.html": "2026-10-29",
@@ -218,7 +198,6 @@
     "./papers/autorse.html": "2026-10-29",
     "./papers/pailitao-mmsearch2.html": "2026-10-29",
 
-    "./news/2026-10-28.html": "2026-10-28",
     "./papers/interq-rl.html": "2026-10-28",
     "./papers/dspark.html": "2026-10-28",
     "./papers/focus-active-critic.html": "2026-10-28",
@@ -241,7 +220,6 @@
     "./papers/bgaflow.html": "2026-10-26",
     "./papers/onelatent.html": "2026-10-26",
 
-    "./news/2026-10-23.html": "2026-10-23",
     "./papers/longzero.html": "2026-10-23",
     "./papers/pace-recurrent-state.html": "2026-10-23",
     "./papers/uni-mem.html": "2026-10-23",
@@ -249,7 +227,6 @@
     "./papers/cape-long-tail.html": "2026-10-23",
     "./papers/finesid.html": "2026-10-23",
 
-    "./news/2026-10-22.html": "2026-10-22",
     "./papers/r2s-teacher-repair.html": "2026-10-22",
     "./papers/cache-engineering-agents.html": "2026-10-22",
     "./papers/bitmtp.html": "2026-10-22",
@@ -259,7 +236,6 @@
 
 
 
-    "./news/2026-10-21.html": "2026-10-21",
     "./papers/latcomm.html": "2026-10-21",
     "./papers/tokengate.html": "2026-10-21",
     "./papers/bridged-self-distillation.html": "2026-10-21",
@@ -267,7 +243,6 @@
     "./papers/sid-topology-preservation.html": "2026-10-21",
     "./papers/flmnet.html": "2026-10-21",
 
-    "./news/2026-10-20.html": "2026-10-20",
     "./papers/dlite.html": "2026-10-20",
     "./papers/acceptance-is-not-speed.html": "2026-10-20",
     "./papers/simopd.html": "2026-10-20",
@@ -275,7 +250,6 @@
     "./papers/qd-rec.html": "2026-10-20",
     "./papers/rerankid.html": "2026-10-20",
 
-    "./news/2026-10-19.html": "2026-10-19",
     "./papers/dropkv.html": "2026-10-19",
     "./papers/hy-memory.html": "2026-10-19",
     "./papers/librarian-agents.html": "2026-10-19",
@@ -283,7 +257,6 @@
     "./papers/recsoup.html": "2026-10-19",
     "./papers/haste.html": "2026-10-19",
 
-    "./news/2026-10-16.html": "2026-10-16",
     "./papers/fold.html": "2026-10-16",
     "./papers/cortex.html": "2026-10-16",
     "./papers/c3-credit-correction.html": "2026-10-16",
@@ -291,7 +264,6 @@
     "./papers/dualgcn.html": "2026-10-16",
     "./papers/xviewrank.html": "2026-10-16",
 
-    "./news/2026-10-15.html": "2026-10-15",
     "./papers/ksa-v2.html": "2026-10-15",
     "./papers/multialloc.html": "2026-10-15",
     "./papers/two-clocks-rlvr.html": "2026-10-15",
@@ -299,7 +271,6 @@
     "./papers/wegr.html": "2026-10-15",
     "./papers/netflix-sid-comparison.html": "2026-10-15",
 
-    "./news/2026-10-14.html": "2026-10-14",
     "./papers/orthros.html": "2026-10-14",
     "./papers/dualquant.html": "2026-10-14",
     "./papers/cig-sft.html": "2026-10-14",
@@ -307,7 +278,6 @@
     "./papers/near-memory-retrieval.html": "2026-10-14",
     "./papers/safe-qe.html": "2026-10-14",
 
-    "./news/2026-10-13.html": "2026-10-13",
     "./papers/ramp.html": "2026-10-13",
     "./papers/presto.html": "2026-10-13",
     "./papers/t2mem.html": "2026-10-13",
@@ -315,7 +285,6 @@
     "./papers/pc-linucb.html": "2026-10-13",
     "./papers/compact-sparse-indexes.html": "2026-10-13",
 
-    "./news/2026-10-12.html": "2026-10-12",
     "./papers/dial-opd.html": "2026-10-12",
     "./papers/vfold.html": "2026-10-12",
     "./papers/attic-kv.html": "2026-10-12",
@@ -323,7 +292,6 @@
     "./papers/h2ce.html": "2026-10-12",
     "./papers/autoregressive-retriever.html": "2026-10-12",
 
-    "./news/2026-10-09.html": "2026-10-09",
     "./papers/engramedit.html": "2026-10-09",
     "./papers/retrieval-credit.html": "2026-10-09",
     "./papers/mirror-personalization.html": "2026-10-09",
@@ -338,7 +306,6 @@
     "./papers/flash-simhash.html": "2026-10-08",
     "./papers/integer.html": "2026-10-08",
 
-    "./news/2026-10-07.html": "2026-10-07",
     "./papers/lightmtp.html": "2026-10-07",
     "./papers/deferkv.html": "2026-10-07",
     "./papers/mempilot.html": "2026-10-07",
@@ -346,8 +313,6 @@
     "./papers/opticalrec.html": "2026-10-07",
     "./papers/cutbce.html": "2026-10-07",
 
-    "./news/2026-10-05.html": "2026-10-05",
-    "./news/2026-10-01.html": "2026-10-01",
     "./papers/stepquant.html": "2026-10-01",
     "./papers/leapquant.html": "2026-10-01",
     "./papers/dr-opd.html": "2026-10-01",
@@ -362,8 +327,6 @@
     "./papers/grp-v01.html": "2026-09-30",
     "./papers/recap-ctr.html": "2026-09-30",
 
-    "./news/2026-09-30.html": "2026-09-30",
-    "./news/2026-09-29.html": "2026-09-29",
     "./papers/toolsearcher.html": "2026-09-29",
     "./papers/g2ptq.html": "2026-09-29",
     "./papers/codehack.html": "2026-09-29",
@@ -371,7 +334,6 @@
     "./papers/esp-retrieval.html": "2026-09-29",
     "./papers/t-rope.html": "2026-09-29",
 
-    "./news/2026-09-28.html": "2026-09-28",
     "./papers/self-play-zero-data.html": "2026-09-28",
     "./papers/flashloop.html": "2026-09-28",
     "./papers/agentx-model.html": "2026-09-28",
@@ -379,7 +341,6 @@
     "./papers/x-rec.html": "2026-09-28",
     "./papers/scalarlens.html": "2026-09-28",
 
-    "./news/2026-09-25.html": "2026-09-25",
     "./papers/aewm.html": "2026-09-25",
     "./papers/uecr-grpo.html": "2026-09-25",
     "./papers/risk-controlled-kv.html": "2026-09-25",
@@ -387,7 +348,6 @@
     "./papers/streaming-user-profiling.html": "2026-09-25",
     "./papers/robust-qss-fusion.html": "2026-09-25",
 
-    "./news/2026-09-23.html": "2026-09-23",
     "./papers/critical-state-rl.html": "2026-09-23",
     "./papers/ier-opd.html": "2026-09-23",
     "./papers/complex-kda.html": "2026-09-23",
@@ -395,7 +355,6 @@
     "./papers/semantic-id-reproducibility.html": "2026-09-23",
     "./papers/gradcir.html": "2026-09-23",
 
-    "./news/2026-09-22.html": "2026-09-22",
     "./papers/recreationworld.html": "2026-09-22",
     "./papers/rheosampling.html": "2026-09-22",
     "./papers/cal-opd.html": "2026-09-22",
@@ -403,7 +362,6 @@
     "./papers/hybrid-gpu-cpu-retrieval.html": "2026-09-22",
     "./papers/adapt-advertiser-profiles.html": "2026-09-22",
 
-    "./news/2026-09-21.html": "2026-09-21",
     "./papers/deepseek-v4-1-flash.html": "2026-09-21",
     "./papers/retireopd.html": "2026-09-21",
     "./papers/on-demand-attention.html": "2026-09-21",
@@ -411,7 +369,6 @@
     "./papers/cofree-reasoning-embedding.html": "2026-09-21",
     "./papers/unirec-dense-feature.html": "2026-09-21",
 
-    "./news/2026-09-18.html": "2026-09-18",
     "./papers/compo-preference-alignment.html": "2026-09-18",
     "./papers/sp3o-value-flattening.html": "2026-09-18",
     "./papers/lgm-latent-graph-memory.html": "2026-09-18",
@@ -419,7 +376,6 @@
     "./papers/lige-gr-listwise-generation.html": "2026-09-18",
     "./papers/angle-sponsored-search.html": "2026-09-18",
 
-    "./news/2026-09-17.html": "2026-09-17",
     "./papers/document-placement.html": "2026-09-17",
     "./papers/loopspec.html": "2026-09-17",
     "./papers/interactive-memory-learning.html": "2026-09-17",
@@ -427,7 +383,6 @@
     "./papers/aura-recommender.html": "2026-09-17",
     "./papers/wolt-uvr.html": "2026-09-17",
 
-    "./news/2026-09-16.html": "2026-09-16",
     "./papers/gavel-skill-routing.html": "2026-09-16",
     "./papers/bellman-policy-optimization.html": "2026-09-16",
     "./papers/mome-memory-embeddings.html": "2026-09-16",
@@ -435,7 +390,6 @@
     "./papers/lazformer.html": "2026-09-16",
     "./papers/varg-generative-retrieval.html": "2026-09-16",
 
-    "./news/2026-09-15.html": "2026-09-15",
     "./papers/sas-context-ranking.html": "2026-09-15",
     "./papers/esrl-expert-exploration.html": "2026-09-15",
     "./papers/lifemem.html": "2026-09-15",
@@ -444,7 +398,6 @@
     "./papers/onela.html": "2026-09-15",
 
 
-    "./news/2026-09-14.html": "2026-09-14",
     "./papers/ncp-archpreview.html": "2026-09-14",
     "./papers/negative-self-distillation.html": "2026-09-14",
     "./papers/grounding-agent-memory.html": "2026-09-14",
@@ -452,7 +405,6 @@
     "./papers/fedhur.html": "2026-09-14",
     "./papers/auto-recsys.html": "2026-09-14",
 
-    "./news/2026-09-11.html": "2026-09-11",
     "./housing/2026-09-11.html": "2026-09-11",
     "./papers/stca-douyin-10k.html": "2026-09-11",
     "./papers/convmem.html": "2026-09-11",
@@ -462,7 +414,6 @@
     "./papers/bottom-up-semantic-ids.html": "2026-09-11",
     "./papers/pdmr.html": "2026-09-11",
 
-    "./news/2026-09-10.html": "2026-09-10",
     "./papers/toolloop.html": "2026-09-10",
     "./papers/hero-history-routing.html": "2026-09-10",
     "./papers/router-prior-bias.html": "2026-09-10",
@@ -470,7 +421,6 @@
     "./papers/more-ranking.html": "2026-09-10",
     "./papers/eager-query.html": "2026-09-10",
 
-    "./news/2026-09-09.html": "2026-09-09",
     "./papers/cache-aware-router.html": "2026-09-09",
     "./papers/gut-reasoning-uncertainty.html": "2026-09-09",
     "./papers/cage-coherence-rag.html": "2026-09-09",
@@ -478,7 +428,6 @@
     "./papers/mural-multimodal.html": "2026-09-09",
     "./papers/llm4aigq.html": "2026-09-09",
 
-    "./news/2026-09-08.html": "2026-09-08",
     "./papers/ace-expert-skipping.html": "2026-09-08",
     "./papers/opd-data-selection.html": "2026-09-08",
     "./papers/beaconkv.html": "2026-09-08",
@@ -530,12 +479,6 @@
     "./papers/amber-event-tokenization.html": "2026-08-27",
     "./papers/transretrieval-industrial-recommendation.html": "2026-08-28",
     "./papers/dceo-long-term-user-value.html": "2026-08-28",
-    "./news/2026-09-04.html": "2026-09-04",
-    "./news/2026-09-03.html": "2026-09-03",
-    "./news/2026-09-02.html": "2026-09-02",
-    "./news/2026-09-01.html": "2026-09-01",
-    "./news/2026-08-31.html": "2026-08-31",
-    "./news/2026-08-28.html": "2026-08-28",
     "./papers/cairo-context-aware-item-profiling.html": "2026-08-26",
     "./papers/recuris-experiential-working-memory.html": "2026-08-27",
     "./papers/spo-plus-stream-aligned-agentic-rl.html": "2026-08-27",
@@ -977,6 +920,64 @@
   });
 
   const newsDates = Object.freeze({
+    "./news/2026-12-16.html": "2026-12-16",
+    "./news/2026-12-14.html": "2026-12-14",
+    "./news/2026-12-11.html": "2026-12-11",
+    "./news/2026-12-09.html": "2026-12-09",
+    "./news/2026-12-08.html": "2026-12-08",
+    "./news/2026-12-07.html": "2026-12-07",
+    "./news/2026-12-02.html": "2026-12-02",
+    "./news/2026-12-01.html": "2026-12-01",
+    "./news/2026-11-30.html": "2026-11-30",
+    "./news/2026-11-27.html": "2026-11-27",
+    "./news/2026-11-26.html": "2026-11-26",
+    "./news/2026-11-25.html": "2026-11-25",
+    "./news/2026-11-24.html": "2026-11-24",
+    "./news/2026-11-23.html": "2026-11-23",
+    "./news/2026-11-20.html": "2026-11-20",
+    "./news/2026-11-19.html": "2026-11-19",
+    "./news/2026-11-09.html": "2026-11-09",
+    "./news/2026-11-06.html": "2026-11-06",
+    "./news/2026-11-02.html": "2026-11-02",
+    "./news/2026-10-30.html": "2026-10-30",
+    "./news/2026-10-29.html": "2026-10-29",
+    "./news/2026-10-28.html": "2026-10-28",
+    "./news/2026-10-23.html": "2026-10-23",
+    "./news/2026-10-22.html": "2026-10-22",
+    "./news/2026-10-21.html": "2026-10-21",
+    "./news/2026-10-20.html": "2026-10-20",
+    "./news/2026-10-19.html": "2026-10-19",
+    "./news/2026-10-16.html": "2026-10-16",
+    "./news/2026-10-15.html": "2026-10-15",
+    "./news/2026-10-14.html": "2026-10-14",
+    "./news/2026-10-13.html": "2026-10-13",
+    "./news/2026-10-12.html": "2026-10-12",
+    "./news/2026-10-09.html": "2026-10-09",
+    "./news/2026-10-07.html": "2026-10-07",
+    "./news/2026-10-05.html": "2026-10-05",
+    "./news/2026-10-01.html": "2026-10-01",
+    "./news/2026-09-30.html": "2026-09-30",
+    "./news/2026-09-29.html": "2026-09-29",
+    "./news/2026-09-28.html": "2026-09-28",
+    "./news/2026-09-25.html": "2026-09-25",
+    "./news/2026-09-23.html": "2026-09-23",
+    "./news/2026-09-22.html": "2026-09-22",
+    "./news/2026-09-21.html": "2026-09-21",
+    "./news/2026-09-18.html": "2026-09-18",
+    "./news/2026-09-17.html": "2026-09-17",
+    "./news/2026-09-16.html": "2026-09-16",
+    "./news/2026-09-15.html": "2026-09-15",
+    "./news/2026-09-14.html": "2026-09-14",
+    "./news/2026-09-11.html": "2026-09-11",
+    "./news/2026-09-10.html": "2026-09-10",
+    "./news/2026-09-09.html": "2026-09-09",
+    "./news/2026-09-08.html": "2026-09-08",
+    "./news/2026-09-04.html": "2026-09-04",
+    "./news/2026-09-03.html": "2026-09-03",
+    "./news/2026-09-02.html": "2026-09-02",
+    "./news/2026-09-01.html": "2026-09-01",
+    "./news/2026-08-31.html": "2026-08-31",
+    "./news/2026-08-28.html": "2026-08-28",
     "./news/2026-08-27.html": "2026-08-27",
     "./news/2026-08-26.html": "2026-08-26",
     "./news/2026-08-25.html": "2026-08-25",
