@@ -1212,6 +1212,7 @@
   });
 
   const housingDates = Object.freeze({
+    "./housing/2026-12-25.html": "2026-12-25",
     "./housing/2026-12-18.html": "2026-12-18",
     "./housing/2026-12-11.html": "2026-12-11",
     "./housing/2026-11-27.html": "2026-11-27",
