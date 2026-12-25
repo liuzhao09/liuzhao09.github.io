@@ -1090,6 +1090,7 @@
   });
 
   const marketDates = Object.freeze({
+    "./market/2026-12-25.html": "2026-12-25",
     "./market/2026-12-24.html": "2026-12-24",
     "./market/2026-12-23.html": "2026-12-23",
     "./market/2026-12-22.html": "2026-12-22",
