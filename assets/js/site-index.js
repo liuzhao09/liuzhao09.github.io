@@ -1,5 +1,12 @@
 (() => {
   const noteDates = Object.freeze({
+    "./papers/coldcast.html": "2026-12-31",
+    "./papers/postcutoff.html": "2026-12-31",
+    "./papers/tfm-rank.html": "2026-12-31",
+    "./papers/dstream.html": "2026-12-31",
+    "./papers/harp-moe.html": "2026-12-31",
+    "./papers/cast-serving.html": "2026-12-31",
+
     "./papers/badger.html": "2026-12-30",
     "./papers/gr-marc.html": "2026-12-30",
     "./papers/driftsid-bench.html": "2026-12-30",
